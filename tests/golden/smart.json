@@ -1,0 +1,1 @@
+{"schema":1,"command":"smart","ok":true,"result":{"available_spare_pct":null,"capacity_bytes":512110190592,"device":"\\\\.\\PhysicalDrive1","media_errors":null,"model":"Test SSD","passed":true,"power_on_hours":100,"reallocated":0,"serial":"SER123","temperature_c":34,"udma_crc_errors":0},"warnings":[]}

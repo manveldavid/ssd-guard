@@ -1,0 +1,1 @@
+{"schema":1,"command":"selftest","ok":false,"result":null,"warnings":["native self-test is not implemented for NVMe devices yet (backlog)"]}

@@ -1,0 +1,25 @@
+[package]
+name = "sg-linux"
+version.workspace = true
+edition.workspace = true
+
+# Linux implementations of the sg-core platform traits (step 16, step of
+# ARCHITECTURE.md sg-linux). The crate stays a workspace member on every
+# host; all its code is `#[cfg(target_os = "linux")]`-gated, so non-Linux
+# builds compile an empty library and nothing breaks (sg-core stays free of
+# any #[cfg]). Dependencies are gated the same way, so every host builds
+# exactly what it uses.
+#
+# Linux plumbing (ARCHITECTURE.md "Зависимости"): O_DIRECT / pread64 /
+# pwrite64 / fsync / statx / statvfs / futimens plumbing via libc. (The
+# planned `filetime` crate turned out unnecessary: its handle-based API is
+# deprecated in favor of std's `File::set_times`, which is itself the
+# `futimens` wrapper — see fileio.rs restore_basic.)
+[target.'cfg(target_os = "linux")'.dependencies]
+sg-core = { path = "../sg-core" }
+libc.workspace = true
+serde_json.workspace = true
+
+# Test-only: temp dirs for the real_fs integration tests (TESTING.md §2).
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+tempfile.workspace = true

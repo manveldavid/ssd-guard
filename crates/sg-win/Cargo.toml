@@ -1,0 +1,18 @@
+[package]
+name = "sg-win"
+version.workspace = true
+edition.workspace = true
+
+# Windows implementations of the sg-core platform traits (windows-rs).
+# The crate stays a workspace member on every host; all its code is
+# `#[cfg(windows)]`-gated, so non-Windows builds compile an empty library
+# (the `windows` crate itself cannot build on non-Windows targets).
+# Dependencies are gated the same way, so every host builds exactly what
+# it uses.
+[target.'cfg(windows)'.dependencies]
+sg-core = { path = "../sg-core" }
+windows.workspace = true
+
+# Test-only: temp dirs for the real_fs integration tests (TESTING.md §2).
+[target.'cfg(windows)'.dev-dependencies]
+tempfile.workspace = true

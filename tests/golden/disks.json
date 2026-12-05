@@ -1,0 +1,1 @@
+{"schema":1,"command":"disks","ok":true,"result":{"disks":[{"bus":"sata","id":"\\\\.\\PhysicalDrive0","label":"ARCHIVE","letters":["E:"],"size_bytes":2000398934016,"type":"ssd"}]},"warnings":["E:: label query failed"]}

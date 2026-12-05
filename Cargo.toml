@@ -1,0 +1,62 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/sg-core",
+    "crates/sg-win",
+    "crates/sg-linux",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+
+# Shared dependency versions are pinned here once and referenced by members
+# via `<dep>.workspace = true`. Add crates from the ARCHITECTURE.md table in
+# later steps only.
+[workspace.dependencies]
+blake3 = "1"
+clap = { version = "4.5", features = ["derive"] }
+console = "0.15"
+dialoguer = "0.11"
+indicatif = "0.17"
+jiff = "1"
+jwalk = "0.8"
+libc = "0.2"
+rayon = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+tempfile = "3"
+thiserror = "2"
+windows = { version = "0.62", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_Storage_IscsiDisc",
+    "Win32_System_IO",
+    "Win32_System_Ioctl",
+] }
+
+# Root binary crate (src/main.rs); also the workspace root.
+[package]
+name = "ssd-guard"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+clap.workspace = true
+indicatif.workspace = true
+jiff.workspace = true
+serde_json.workspace = true
+sg-core = { path = "crates/sg-core" }
+
+# Test-only: temp dirs for the real_fs verify integration test (TESTING.md §2).
+[dev-dependencies]
+tempfile.workspace = true
+
+# Platform backends are wired per target OS (ARCHITECTURE.md: concrete
+# implementations attach in main.rs for the target OS).
+[target.'cfg(windows)'.dependencies]
+sg-win = { path = "crates/sg-win" }
+[target.'cfg(target_os = "linux")'.dependencies]
+sg-linux = { path = "crates/sg-linux" }

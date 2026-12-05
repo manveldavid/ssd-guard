@@ -1,0 +1,27 @@
+[package]
+name = "sg-core"
+version.workspace = true
+edition.workspace = true
+
+# Platform-independent kernel: no #[cfg(target_os)] allowed here.
+# Platform-specific code lives behind traits in sg-win / sg-linux.
+[dependencies]
+blake3.workspace = true
+# ASCII decorations of the wizard's dialoguer theme (owner decision of
+# 2026-12-04) — the same console crate dialoguer builds on.
+console.workspace = true
+# Wizard terminal implementation (step 13): dialoguer prompts; progress is
+# plain throttled stdout lines (no indicatif since 2026-12-04 — see
+# InteractiveUi docs).
+dialoguer.workspace = true
+jiff.workspace = true
+jwalk.workspace = true
+rayon.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+
+# Test-only: temp dirs for the fake-smartctl runner tests (TESTING.md §3).
+[dev-dependencies]
+tempfile.workspace = true
