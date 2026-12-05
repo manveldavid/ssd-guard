@@ -57,6 +57,7 @@ fn smart_chain_wins_with_native_nvme() {
     let sources = SmartSources {
         nvme_native: Some(&native),
         sat_native: Some(&native),
+        snt_native: Some(&native),
         bus: Some(BusKind::Nvme),
     };
     let (report, warnings) =
@@ -121,6 +122,54 @@ fn native_sat_read_smart_reports_real_fields() {
             println!("RESULT: failure — every transport was rejected");
             println!("reason: {err}");
             panic!("native SAT pass-through failed on {device}: {err}");
+        }
+    }
+}
+
+/// Live check for the SNT (NVMe-over-USB) vendor transports (revision 4,
+/// owner direction of 2026-12-05): reads the NVMe SMART/Health log through
+/// the Realtek → ASMedia → JMicron tunnel matrix on the device named by
+/// `SG_LIVE_DEVICE` (run elevated). READ-ONLY admin commands only
+/// (IDENTIFY CONTROLLER + GET LOG PAGE 0x02). Prints which tunnel won and
+/// every failure reason (sense dumps included) plus the report fields as
+/// gate evidence; no field is asserted (bridge/firmware dependent). Without
+/// the env variable the test passes silently.
+///
+/// ```text
+/// set SG_LIVE_DEVICE=\\.\PhysicalDrive1
+/// cargo test -p sg-win --test smart_live snt_read_smart_reports_real_fields -- --ignored --nocapture
+/// ```
+#[test]
+#[ignore = "live: SNT bridge matrix on SG_LIVE_DEVICE (elevated, USB NVMe enclosure)"]
+fn snt_read_smart_reports_real_fields() {
+    let Ok(device) = std::env::var("SG_LIVE_DEVICE") else {
+        return; // env not set: silent skip
+    };
+    if device.is_empty() {
+        return;
+    }
+    println!("device: {device}");
+    match sg_win::snt::snt_read_smart(&device) {
+        Ok((report, warnings)) => {
+            println!("RESULT: success — an SNT tunnel delivered a parseable health log");
+            for warning in &warnings {
+                println!("transport note: {warning}");
+            }
+            println!("model:           {:?}", report.model);
+            println!("serial:          {:?}", report.serial);
+            println!("passed:          {:?}", report.passed);
+            println!("temperature_c:   {:?}", report.temperature_c);
+            println!("power_on_hours:  {:?}", report.power_on_hours);
+            println!("media_errors:    {:?}", report.media_errors);
+            println!("available_spare: {:?}", report.available_spare_pct);
+            println!("capacity:        {:?}", report.capacity_bytes);
+        }
+        Err(err) => {
+            // The gate decides on a failure: the message enumerates the
+            // reason of every bridge; report it cleanly, no unwrap noise.
+            println!("RESULT: failure — every SNT tunnel was rejected");
+            println!("reason: {err}");
+            panic!("SNT read failed on {device}: {err}");
         }
     }
 }

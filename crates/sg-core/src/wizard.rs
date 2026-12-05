@@ -1151,6 +1151,7 @@ fn smart_step(
     let sources = SmartSources {
         nvme_native: deps.smart_native,
         sat_native: deps.smart_native,
+        snt_native: deps.smart_native,
         bus,
     };
     match smart_report(device, &sources) {
@@ -4513,10 +4514,11 @@ mod tests {
             "no machine-warning lines at all: {:?}",
             ui.says()
         );
-        // ...and rides in the JSON report.
+        // ...and rides in the JSON report (revision 4 wording: the warning
+        // names both non-NVMe readers).
         let json_text = json_report_text(out.path());
         assert!(
-            json_text.contains("no native SAT/ATA SMART provider"),
+            json_text.contains("no native SAT/ATA or SNT SMART provider"),
             "{json_text}"
         );
         assert!(manifest_file(dir.path()).is_file(), "verify still ran");
@@ -4561,6 +4563,10 @@ mod tests {
                         "[SPTD+RW+CDB16] data-in pass-through failed".to_owned(),
                     ],
                 ))
+            }
+
+            fn snt_smart(&self, _: &str) -> Result<(SmartReport, Vec<String>), SgError> {
+                Err(SgError::Other("mock: no snt".to_owned()))
             }
         }
 
@@ -4640,6 +4646,10 @@ mod tests {
                     vec!["mock raw failure note".to_owned()],
                 ))
             }
+
+            fn snt_smart(&self, _: &str) -> Result<(SmartReport, Vec<String>), SgError> {
+                Err(SgError::Other("mock: no snt".to_owned()))
+            }
         }
 
         let dir = TempDir::new().expect("tempdir");
@@ -4718,6 +4728,10 @@ mod tests {
 
             fn sat_smart(&self, _: &str) -> Result<(SmartReport, Vec<String>), SgError> {
                 Err(SgError::Other("mock: no sat".to_owned()))
+            }
+
+            fn snt_smart(&self, _: &str) -> Result<(SmartReport, Vec<String>), SgError> {
+                Err(SgError::Other("mock: no snt".to_owned()))
             }
         }
 
@@ -4858,6 +4872,11 @@ mod tests {
                     },
                     Vec::new(),
                 ))
+            }
+
+            fn snt_smart(&self, _: &str) -> Result<(SmartReport, Vec<String>), SgError> {
+                // SAT answers first on a USB disk — SNT must never run.
+                Err(SgError::Other("mock: no snt".to_owned()))
             }
         }
 

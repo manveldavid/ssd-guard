@@ -1,9 +1,13 @@
-//! Unified native SMART module (DECISIONS.md D6, revision 3): by the
-//! device's attachment bus exactly ONE platform-native reader runs —
-//! NVMe → the protocol-specific query, SATA/USB/unclassified → the SAT/ATA
-//! pass-through — and maps the outcome to the stable exit codes (UX.md §3).
-//! There is no subprocess, no embedded payload and no smartctl anywhere in
-//! this module (D6-3: the whole smartctl infrastructure was removed).
+//! Unified native SMART module (DECISIONS.md D6, revision 4): by the
+//! device's attachment bus a platform-native reader runs — NVMe → the
+//! protocol-specific query; SATA/USB/unclassified → the SAT/ATA
+//! pass-through first, then the SNT vendor transports (revision 4,
+//! owner direction of 2026-12-05: a USB-attached NVMe drive rejects every
+//! ATA command and stornvme is not in the stack — the three known
+//! NVMe-over-USB vendor tunnels are the only native way to reach it) — and
+//! the outcome maps to the stable exit codes (UX.md §3). There is no
+//! subprocess, no embedded payload and no smartctl anywhere in this
+//! module (D6-3: the whole smartctl infrastructure was removed).
 //!
 //! Exit rules (UX.md §3, no new codes): no reader could produce a report →
 //! [`SgError::SmartUnavailable`] (5); a report with `passed == false` → 3;
@@ -190,6 +194,7 @@ pub fn render_summary(report: &SmartReport) -> String {
 /// data came from (step 14a: "какие источники попробованы — в warnings").
 pub const SOURCE_NVME_NATIVE: &str = "SMART source: native NVMe (IOCTL_STORAGE_QUERY_PROPERTY)";
 pub const SOURCE_SAT_NATIVE: &str = "SMART source: native SAT/ATA pass-through";
+pub const SOURCE_SNT_NATIVE: &str = "SMART source: native SNT (NVMe-over-USB vendor transport)";
 
 /// Platform-native SMART provider (D6-3): implemented by the platform backend
 /// (sg-win) and attached in main.rs, so sg-core stays free of platform code.
@@ -204,21 +209,32 @@ pub trait NativeSmart {
 
     /// Best-effort SAT/ATA pass-through read (sg-win ata.rs).
     fn sat_smart(&self, device: &str) -> Result<(SmartReport, Vec<String>), SgError>;
+
+    /// Best-effort SNT (NVMe-over-USB) vendor-transport read (sg-win
+    /// snt.rs): the three known bridge tunnels (Realtek, ASMedia, JMicron)
+    /// are tried until one delivers the NVMe health log. Runs only after
+    /// the SAT pass-through failed on a non-NVMe bus (revision 4).
+    fn snt_smart(&self, device: &str) -> Result<(SmartReport, Vec<String>), SgError>;
 }
 
 /// Everything the native selection needs beyond the device string. Built in
 /// main.rs: the attachment bus comes from the platform probe, the readers
-/// from the platform backend (a backend may expose only one of the two).
+/// from the platform backend (a backend may expose any subset; sg-linux
+/// implements none of the three today).
 #[derive(Default)]
 pub struct SmartSources<'a> {
     /// Native NVMe reader; runs ONLY on a known-NVMe bus (stornvme does not
     /// translate SAT).
     pub nvme_native: Option<&'a dyn NativeSmart>,
-    /// Native SAT/ATA reader; runs on every non-NVMe (or unclassified) bus.
+    /// Native SAT/ATA reader; runs first on every non-NVMe (or
+    /// unclassified) bus.
     pub sat_native: Option<&'a dyn NativeSmart>,
+    /// Native SNT (NVMe-over-USB) reader; runs on a non-NVMe bus after the
+    /// SAT pass-through failed (revision 4 — the USB-attached-NVMe case).
+    pub snt_native: Option<&'a dyn NativeSmart>,
     /// Attachment bus of the resolved device (from the probe). `Some(Nvme)`
-    /// selects the NVMe reader; Sata/Usb/Unknown/unclassified select the SAT
-    /// reader.
+    /// selects the NVMe reader; Sata/Usb/Unknown/unclassified select the
+    /// SAT reader, falling back to the SNT reader on failure.
     pub bus: Option<BusKind>,
 }
 
@@ -232,54 +248,96 @@ pub struct SmartChainFailure {
     pub warnings: Vec<String>,
 }
 
-/// Runs the D6-3 native selection for `device`. By the attachment bus
-/// exactly ONE reader is attempted; its report comes back with the source
-/// tag plus its own notes. A missing reader or a failed query yields
+/// Runs the D6 (revision 4) native selection for `device`. A known-NVMe
+/// bus runs exactly one reader (the NVMe query); every other bus runs the
+/// SAT pass-through first, falling back to the SNT vendor transports on
+/// failure (a USB-attached NVMe drive rejects every ATA command, and a
+/// failed SAT tells nothing about which tunnel — if any — reaches the
+/// drive behind the bridge). A successful report comes back with the
+/// source tag plus its own notes; a total failure yields
 /// [`SmartChainFailure`] with [`SgError::SmartUnavailable`] (exit 5 in
-/// subcommands; in the wizard a warning, checks continue).
+/// subcommands; in the wizard a warning, checks continue) carrying every
+/// reason collected along the way.
 pub fn smart_report(
     device: &str,
     sources: &SmartSources<'_>,
 ) -> Result<(SmartReport, Vec<String>), SmartChainFailure> {
     let mut warnings = Vec::new();
-    let nvme_bus = sources.bus == Some(BusKind::Nvme);
-    let (reader, source_tag, reader_name) = if nvme_bus {
-        (sources.nvme_native, SOURCE_NVME_NATIVE, "native NVMe query")
-    } else {
-        (
-            sources.sat_native,
-            SOURCE_SAT_NATIVE,
-            "native SAT/ATA pass-through query",
-        )
-    };
-    let Some(native) = reader else {
-        warnings.push(if nvme_bus {
-            "device is NVMe but no native NVMe SMART provider is attached".to_owned()
-        } else {
-            "no native SAT/ATA SMART provider is attached".to_owned()
-        });
+    if sources.bus == Some(BusKind::Nvme) {
+        if let Some(report) = run_reader(
+            sources.nvme_native,
+            device,
+            |native, device| native.nvme_health(device),
+            SOURCE_NVME_NATIVE,
+            "native NVMe query",
+            &mut warnings,
+        ) {
+            return Ok((report, std::mem::take(&mut warnings)));
+        }
+        if sources.nvme_native.is_none() {
+            warnings
+                .push("device is NVMe but no native NVMe SMART provider is attached".to_owned());
+        }
         return Err(SmartChainFailure {
             error: SgError::SmartUnavailable,
             warnings,
         });
-    };
-    let attempted = if nvme_bus {
-        native.nvme_health(device)
-    } else {
-        native.sat_smart(device)
-    };
-    match attempted {
+    }
+    // Non-NVMe (or unclassified) bus: SAT first — the majority of USB
+    // bridges are SATA bridges speaking SAT — then the SNT vendor
+    // transports (revision 4).
+    if let Some(report) = run_reader(
+        sources.sat_native,
+        device,
+        |native, device| native.sat_smart(device),
+        SOURCE_SAT_NATIVE,
+        "native SAT/ATA pass-through query",
+        &mut warnings,
+    ) {
+        return Ok((report, std::mem::take(&mut warnings)));
+    }
+    if let Some(report) = run_reader(
+        sources.snt_native,
+        device,
+        |native, device| native.snt_smart(device),
+        SOURCE_SNT_NATIVE,
+        "native SNT (NVMe-over-USB) query",
+        &mut warnings,
+    ) {
+        return Ok((report, std::mem::take(&mut warnings)));
+    }
+    if sources.sat_native.is_none() && sources.snt_native.is_none() {
+        warnings.push("no native SAT/ATA or SNT SMART provider is attached".to_owned());
+    }
+    Err(SmartChainFailure {
+        error: SgError::SmartUnavailable,
+        warnings,
+    })
+}
+
+/// Runs one reader (if attached): a report gets the source tag plus the
+/// reader's own notes appended to `warnings`; a failure appends the
+/// reason. `None` means "this reader produced nothing" — the caller
+/// decides whether another reader follows (absence of the reader itself
+/// is silent here; the caller owns the "no provider attached" notes).
+fn run_reader(
+    reader: Option<&dyn NativeSmart>,
+    device: &str,
+    call: impl Fn(&dyn NativeSmart, &str) -> Result<(SmartReport, Vec<String>), SgError>,
+    source_tag: &str,
+    reader_name: &str,
+    warnings: &mut Vec<String>,
+) -> Option<SmartReport> {
+    let native = reader?;
+    match call(native, device) {
         Ok((report, mut source_warnings)) => {
             warnings.push(source_tag.to_owned());
             warnings.append(&mut source_warnings);
-            Ok((report, warnings))
+            Some(report)
         }
         Err(err) => {
             warnings.push(format!("{reader_name} failed: {err}"));
-            Err(SmartChainFailure {
-                error: SgError::SmartUnavailable,
-                warnings,
-            })
+            None
         }
     }
 }
@@ -504,8 +562,10 @@ mod selection_tests {
     struct MockNative {
         nvme_ok: Option<bool>,
         sat_ok: Option<bool>,
+        snt_ok: Option<bool>,
         nvme_calls: Cell<u32>,
         sat_calls: Cell<u32>,
+        snt_calls: Cell<u32>,
     }
 
     impl MockNative {
@@ -513,8 +573,10 @@ mod selection_tests {
             Self {
                 nvme_ok: Some(true),
                 sat_ok: None,
+                snt_ok: None,
                 nvme_calls: Cell::new(0),
                 sat_calls: Cell::new(0),
+                snt_calls: Cell::new(0),
             }
         }
 
@@ -522,8 +584,10 @@ mod selection_tests {
             Self {
                 nvme_ok: Some(false),
                 sat_ok: Some(false),
+                snt_ok: Some(false),
                 nvme_calls: Cell::new(0),
                 sat_calls: Cell::new(0),
+                snt_calls: Cell::new(0),
             }
         }
 
@@ -531,8 +595,23 @@ mod selection_tests {
             Self {
                 nvme_ok: None,
                 sat_ok: Some(true),
+                snt_ok: None,
                 nvme_calls: Cell::new(0),
                 sat_calls: Cell::new(0),
+                snt_calls: Cell::new(0),
+            }
+        }
+
+        /// SAT fails, SNT succeeds — the USB-attached-NVMe shape the
+        /// revision-4 fallback exists for.
+        fn sat_fails_snt_ok() -> Self {
+            Self {
+                nvme_ok: None,
+                sat_ok: Some(false),
+                snt_ok: Some(true),
+                nvme_calls: Cell::new(0),
+                sat_calls: Cell::new(0),
+                snt_calls: Cell::new(0),
             }
         }
     }
@@ -571,6 +650,15 @@ mod selection_tests {
                 None => Err(SgError::Unimplemented("no sat mock".to_owned())),
             }
         }
+
+        fn snt_smart(&self, _device: &str) -> Result<(SmartReport, Vec<String>), SgError> {
+            self.snt_calls.set(self.snt_calls.get() + 1);
+            match self.snt_ok {
+                Some(true) => Ok((mock_report("snt-mock"), vec!["mock snt note".to_owned()])),
+                Some(false) => Err(SgError::Other("snt bridge rejected".to_owned())),
+                None => Err(SgError::Unimplemented("no snt mock".to_owned())),
+            }
+        }
     }
 
     #[test]
@@ -579,12 +667,14 @@ mod selection_tests {
         let sources = SmartSources {
             nvme_native: Some(&native),
             sat_native: Some(&native),
+            snt_native: Some(&native),
             bus: Some(BusKind::Nvme),
         };
         let (report, warnings) = smart_report("dev", &sources).unwrap();
         assert_eq!(report.device, "nvme-mock");
         assert_eq!(native.nvme_calls.get(), 1);
         assert_eq!(native.sat_calls.get(), 0, "SAT must not run on NVMe bus");
+        assert_eq!(native.snt_calls.get(), 0, "SNT must not run on NVMe bus");
         assert!(warnings.contains(&SOURCE_NVME_NATIVE.to_owned()));
         assert!(warnings.contains(&"mock nvme note".to_owned()));
     }
@@ -601,14 +691,64 @@ mod selection_tests {
             let sources = SmartSources {
                 nvme_native: Some(&native),
                 sat_native: Some(&native),
+                snt_native: Some(&native),
                 bus: Some(bus),
             };
             let (report, warnings) = smart_report("dev", &sources).unwrap();
             assert_eq!(report.device, "sat-mock");
             assert_eq!(native.nvme_calls.get(), 0, "NVMe reader is NVMe-bus only");
             assert_eq!(native.sat_calls.get(), 1);
+            assert_eq!(native.snt_calls.get(), 0, "SAT success short-circuits SNT");
             assert!(warnings.contains(&SOURCE_SAT_NATIVE.to_owned()));
         }
+    }
+
+    #[test]
+    fn sat_failure_falls_back_to_the_snt_transports() {
+        // The revision-4 core: SAT fails (the ATA commands cannot reach an
+        // NVMe drive behind the bridge) → the SNT tunnels run, and their
+        // report wins with the SAT failure reason preserved in warnings.
+        for bus in [
+            BusKind::Usb,
+            BusKind::Unknown,
+            BusKind::Other,
+            BusKind::Sata,
+        ] {
+            let native = MockNative::sat_fails_snt_ok();
+            let sources = SmartSources {
+                nvme_native: Some(&native),
+                sat_native: Some(&native),
+                snt_native: Some(&native),
+                bus: Some(bus),
+            };
+            let (report, warnings) = smart_report("dev", &sources).unwrap();
+            assert_eq!(report.device, "snt-mock");
+            assert_eq!(native.sat_calls.get(), 1);
+            assert_eq!(native.snt_calls.get(), 1);
+            assert!(warnings.contains(&SOURCE_SNT_NATIVE.to_owned()));
+            assert!(
+                warnings
+                    .iter()
+                    .any(|w| w.contains("native SAT/ATA pass-through query failed")),
+                "SAT reason must survive: {warnings:?}"
+            );
+            assert!(warnings.contains(&"mock snt note".to_owned()));
+        }
+    }
+
+    #[test]
+    fn sat_absence_leaves_snt_as_the_first_reader() {
+        // A backend without a SAT reader still gets the SNT shot.
+        let native = MockNative::sat_fails_snt_ok();
+        let sources = SmartSources {
+            nvme_native: None,
+            sat_native: None,
+            snt_native: Some(&native),
+            bus: Some(BusKind::Usb),
+        };
+        let (report, _) = smart_report("dev", &sources).unwrap();
+        assert_eq!(report.device, "snt-mock");
+        assert_eq!(native.snt_calls.get(), 1);
     }
 
     #[test]
@@ -620,12 +760,14 @@ mod selection_tests {
         let sources = SmartSources {
             nvme_native: Some(&native),
             sat_native: Some(&native),
+            snt_native: Some(&native),
             bus: None,
         };
         let (report, _) = smart_report(r"\\.\PhysicalDrive4", &sources).unwrap();
         assert_eq!(report.device, "sat-mock");
         assert_eq!(native.nvme_calls.get(), 0);
         assert_eq!(native.sat_calls.get(), 1);
+        assert_eq!(native.snt_calls.get(), 0);
     }
 
     #[test]
@@ -634,6 +776,7 @@ mod selection_tests {
         let sources = SmartSources {
             nvme_native: None,
             sat_native: None,
+            snt_native: None,
             bus: Some(BusKind::Nvme),
         };
         let failure = smart_report("dev", &sources).unwrap_err();
@@ -648,10 +791,11 @@ mod selection_tests {
             failure.warnings
         );
 
-        // Non-NVMe bus without a SAT reader.
+        // Non-NVMe bus without any non-NVMe reader.
         let sources = SmartSources {
             nvme_native: None,
             sat_native: None,
+            snt_native: None,
             bus: Some(BusKind::Usb),
         };
         let failure = smart_report("dev", &sources).unwrap_err();
@@ -660,7 +804,7 @@ mod selection_tests {
             failure
                 .warnings
                 .iter()
-                .any(|w| w.contains("no native SAT/ATA SMART provider")),
+                .any(|w| w.contains("no native SAT/ATA or SNT SMART provider")),
             "got: {:?}",
             failure.warnings
         );
@@ -672,6 +816,7 @@ mod selection_tests {
         let sources = SmartSources {
             nvme_native: Some(&native),
             sat_native: Some(&native),
+            snt_native: Some(&native),
             bus: Some(BusKind::Nvme),
         };
         let failure = smart_report("dev", &sources).unwrap_err();
@@ -686,19 +831,31 @@ mod selection_tests {
             failure.warnings
         );
 
-        // Same for the SAT reader on a SATA bus.
+        // SATA bus with every reader failing: both reasons ride (SAT first,
+        // then the SNT transports).
         let sources = SmartSources {
             nvme_native: Some(&native),
             sat_native: Some(&native),
+            snt_native: Some(&native),
             bus: Some(BusKind::Sata),
         };
         let failure = smart_report("dev", &sources).unwrap_err();
         assert!(matches!(failure.error, SgError::SmartUnavailable));
+        assert_eq!(native.sat_calls.get(), 1);
+        assert_eq!(native.snt_calls.get(), 1);
         assert!(
             failure
                 .warnings
                 .iter()
                 .any(|w| w.contains("native SAT/ATA pass-through query failed")),
+            "got: {:?}",
+            failure.warnings
+        );
+        assert!(
+            failure
+                .warnings
+                .iter()
+                .any(|w| w.contains("native SNT (NVMe-over-USB) query failed")),
             "got: {:?}",
             failure.warnings
         );

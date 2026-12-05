@@ -312,6 +312,10 @@ mod tests {
         fn sat_smart(&self, _device: &str) -> Result<(SmartReport, Vec<String>), SgError> {
             Err(SgError::Unimplemented("mock has no SAT".to_owned()))
         }
+
+        fn snt_smart(&self, _device: &str) -> Result<(SmartReport, Vec<String>), SgError> {
+            Err(SgError::Unimplemented("mock has no SNT".to_owned()))
+        }
     }
 
     /// Hermetic source config: only the injected native mock can answer
@@ -320,6 +324,7 @@ mod tests {
         SmartSources {
             nvme_native: native,
             sat_native: None,
+            snt_native: None,
             bus: if native.is_some() {
                 Some(BusKind::Nvme)
             } else {
@@ -480,6 +485,10 @@ mod tests {
                 let mut report = report(device, Some(true), None);
                 report.reallocated = Some(if idx == 0 { 1 } else { 4 });
                 Ok((report, Vec::new()))
+            }
+
+            fn snt_smart(&self, _device: &str) -> Result<(SmartReport, Vec<String>), SgError> {
+                Err(SgError::Unimplemented("no snt".to_owned()))
             }
         }
         let growing = GrowingRealloc {

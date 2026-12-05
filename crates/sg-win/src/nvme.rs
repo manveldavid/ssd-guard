@@ -294,8 +294,9 @@ fn read_health_handle(handle: HANDLE, path: &str) -> Result<(SmartReport, Vec<St
 /// `IOCTL_DISK_GET_DRIVE_GEOMETRY_EX` first — it works under query-only
 /// handles without elevation — falling back to
 /// `IOCTL_DISK_GET_LENGTH_INFO` (needs read access). Same policy as the
-/// probe; both failures degrade to `None`.
-fn device_capacity(handle: HANDLE) -> Option<u64> {
+/// probe; both failures degrade to `None`. Shared with the snt.rs SNT
+/// transports (the capacity ioctls run on any handle, read-write included).
+pub(crate) fn device_capacity(handle: HANDLE) -> Option<u64> {
     let mut geometry = [0u8; 128];
     if let Ok(returned) =
         unsafe { issue_ioctl(handle, IOCTL_DISK_GET_DRIVE_GEOMETRY_EX, &[], &mut geometry) }
@@ -310,8 +311,39 @@ fn device_capacity(handle: HANDLE) -> Option<u64> {
     crate::probe::parse_length_bytes(&length[..returned])
 }
 
+/// One ASCII field of the Identify Controller page (`offset`, `len` bytes):
+/// NVMe strings are ASCII, space-padded (no ATA byte swapping). Printable
+/// bytes are kept, the result trimmed; empty/absent → `None`.
+fn identify_controller_field(id_ctrl: &[u8], offset: usize, len: usize) -> Option<String> {
+    let end = offset.checked_add(len)?;
+    if id_ctrl.len() < end {
+        return None;
+    }
+    let text: String = id_ctrl[offset..end]
+        .iter()
+        .filter(|&&byte| (0x20..=0x7E).contains(&byte))
+        .map(|&byte| byte as char)
+        .collect();
+    let trimmed = text.trim_matches(' ').to_owned();
+    (!trimmed.is_empty()).then_some(trimmed)
+}
+
+/// (model, serial) from the 4096-byte Identify Controller page (NVMe Base
+/// Spec "Identify Controller data structure"): serial = bytes 4..24 (SN,
+/// 20 bytes), model = bytes 24..64 (MN, 40 bytes). This is the only
+/// reliable identity source over USB bridges — the storage descriptor
+/// names the BRIDGE there (the same gate-1 live finding as over SAT).
+pub fn parse_identity_controller(id_ctrl: &[u8]) -> (Option<String>, Option<String>) {
+    (
+        identify_controller_field(id_ctrl, 24, 40),
+        identify_controller_field(id_ctrl, 4, 20),
+    )
+}
+
 /// sg-win implementation of the sg-core native provider (D6-3); attached in
-/// main.rs so sg-core stays platform-independent.
+/// main.rs so sg-core stays platform-independent. `snt_smart` covers the
+/// NVMe-over-USB bridges (snt.rs) — the third leg of the D6 chain (revision
+/// 4, owner direction of 2026-12-05).
 pub struct NativeSmartWin;
 
 impl sg_core::smart::NativeSmart for NativeSmartWin {
@@ -321,6 +353,10 @@ impl sg_core::smart::NativeSmart for NativeSmartWin {
 
     fn sat_smart(&self, device: &str) -> Result<(SmartReport, Vec<String>), SgError> {
         crate::ata::sat_read_smart(device)
+    }
+
+    fn snt_smart(&self, device: &str) -> Result<(SmartReport, Vec<String>), SgError> {
+        crate::snt::snt_read_smart(device)
     }
 }
 
@@ -498,5 +534,31 @@ mod tests {
                 .any(|w| w.contains("available spare (3%) is below the threshold (10%)")),
             "got: {warnings:?}"
         );
+    }
+
+    #[test]
+    fn identity_controller_strings_parse_and_trim() {
+        // NVMe layout: SN at bytes 4..24 (20), MN at bytes 24..64 (40),
+        // both ASCII space-padded (no ATA byte swapping). Non-printable
+        // bytes are dropped by the parser.
+        let mut id_ctrl = vec![0u8; 4096];
+        let mut serial = [b' '; 20];
+        serial[..13].copy_from_slice(b"K5G521XY12345");
+        id_ctrl[4..24].copy_from_slice(&serial);
+        let mut model = [b' '; 40];
+        // An embedded NUL must be dropped without cutting the field: the
+        // parse rejoins "SA2000" and "M81000G" around it.
+        let with_nul = b"KINGSTON SA2000\x00M81000G"; // 23 bytes
+        model[..with_nul.len()].copy_from_slice(with_nul);
+        id_ctrl[24..64].copy_from_slice(&model);
+        let (model, serial) = parse_identity_controller(&id_ctrl);
+        assert_eq!(model.as_deref(), Some("KINGSTON SA2000M81000G"));
+        assert_eq!(serial.as_deref(), Some("K5G521XY12345"));
+        // A short buffer degrades per field: the model (24..64) no longer
+        // fits, the serial (4..24) still does.
+        let (model, serial) = parse_identity_controller(&id_ctrl[..30]);
+        assert_eq!(model, None);
+        assert_eq!(serial.as_deref(), Some("K5G521XY12345"));
+        assert_eq!(parse_identity_controller(&[]), (None, None));
     }
 }

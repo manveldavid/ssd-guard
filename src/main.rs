@@ -545,13 +545,15 @@ fn run_smart(path: &str) -> SmartOutcome {
     }
 }
 
-/// Native smart source configuration for the subcommands (D6-3): the
-/// platform provider is attached to both reader slots; [`smart_report`]
-/// picks the slot (and therefore the method) by the device's bus.
+/// Native smart source configuration for the subcommands (D6-3 + revision
+/// 4): the platform provider is attached to every reader slot;
+/// [`smart_report`] picks the slot (and therefore the method) by the
+/// device's bus, with the SNT transports as the SAT fallback.
 fn smart_sources(bus: Option<sg_core::BusKind>) -> SmartSources<'static> {
     SmartSources {
         nvme_native: native_provider(),
         sat_native: native_provider(),
+        snt_native: native_provider(),
         bus,
     }
 }

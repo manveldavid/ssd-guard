@@ -50,7 +50,7 @@ use windows::Win32::Storage::FileSystem::{
 };
 use windows::Win32::Storage::IscsiDisc::{
     IOCTL_SCSI_PASS_THROUGH, IOCTL_SCSI_PASS_THROUGH_DIRECT, SCSI_IOCTL_DATA_IN,
-    SCSI_IOCTL_DATA_UNSPECIFIED, SCSI_PASS_THROUGH, SCSI_PASS_THROUGH_DIRECT,
+    SCSI_IOCTL_DATA_OUT, SCSI_IOCTL_DATA_UNSPECIFIED, SCSI_PASS_THROUGH, SCSI_PASS_THROUGH_DIRECT,
 };
 
 use sg_core::error::SgError;
@@ -722,9 +722,9 @@ impl Variant {
 }
 
 /// Resolves the device argument into the `\\.\PhysicalDriveN` path the
-/// pass-through functions work on (shared by the SMART and self-test
-/// commands).
-fn passthrough_device_path(device: &str) -> Result<String, SgError> {
+/// pass-through functions work on (shared by the SMART, self-test and
+/// snt.rs SNT transports).
+pub(crate) fn passthrough_device_path(device: &str) -> Result<String, SgError> {
     let number = physical_drive_number(device).ok_or_else(|| {
         SgError::Other(format!(
             "native SAT pass-through needs a \\\\.\\PhysicalDriveN device, got '{device}'"
@@ -744,7 +744,7 @@ struct MatrixOutcome<T> {
 
 /// True for the Win32 ERROR_ACCESS_DENIED code (the open-needs-elevation
 /// signature of the pass-through handle).
-fn is_access_denied(err: &windows::core::Error) -> bool {
+pub(crate) fn is_access_denied(err: &windows::core::Error) -> bool {
     err.code() == HRESULT::from_win32(ERROR_ACCESS_DENIED.0)
 }
 
@@ -1024,7 +1024,7 @@ fn resolve_identity(
 /// bit only satisfies the SCSI stack's access check. On physical drives this
 /// normally requires elevation; the raw Win32 error is returned so the
 /// variant matrix can classify ERROR_ACCESS_DENIED.
-fn open_for_passthrough(path: &str) -> Result<HANDLE, windows::core::Error> {
+pub(crate) fn open_for_passthrough(path: &str) -> Result<HANDLE, windows::core::Error> {
     let mut wide: Vec<u16> = path.encode_utf16().collect();
     wide.push(0);
     unsafe {
@@ -1050,8 +1050,13 @@ fn copy_cdb_into(cdb: &[u8]) -> ([u8; 16], u8) {
 }
 
 /// Issues one SPTD PIO Data-In command into the aligned buffer and copies
-/// the data out.
-fn sptd_data_in(handle: HANDLE, cdb: &[u8], data_len: usize) -> Result<Vec<u8>, SgError> {
+/// the data out. Shared with the snt.rs SNT transports (their Realtek and
+/// ASMedia CDBs and the JMicron data/reply phases are all Data-In).
+pub(crate) fn sptd_data_in(
+    handle: HANDLE,
+    cdb: &[u8],
+    data_len: usize,
+) -> Result<Vec<u8>, SgError> {
     use sg_core::traits::AlignedBuf;
 
     // One aligned buffer: [0..DATA_OFFSET) unused, data at DATA_OFFSET.
@@ -1093,7 +1098,7 @@ fn sptd_data_in(handle: HANDLE, cdb: &[u8], data_len: usize) -> Result<Vec<u8>, 
 }
 
 /// Issues one SPTD non-data command.
-fn sptd_non_data(handle: HANDLE, cdb: &[u8]) -> Result<PassThroughOutcome, SgError> {
+pub(crate) fn sptd_non_data(handle: HANDLE, cdb: &[u8]) -> Result<PassThroughOutcome, SgError> {
     let (cdb_field, cdb_length) = copy_cdb_into(cdb);
     let mut sptd = SCSI_PASS_THROUGH_DIRECT {
         Length: std::mem::size_of::<SCSI_PASS_THROUGH_DIRECT>() as u16,
@@ -1213,18 +1218,60 @@ fn spt_non_data(handle: HANDLE, cdb: &[u8]) -> Result<(u8, Vec<u8>), SgError> {
 }
 
 /// Outcome of one SCSI pass-through request.
-struct PassThroughOutcome {
+pub(crate) struct PassThroughOutcome {
     /// SCSI status byte (0 = GOOD).
-    scsi_status: u8,
+    pub(crate) scsi_status: u8,
     /// Sense data returned by the driver (empty when none).
-    sense: Vec<u8>,
+    pub(crate) sense: Vec<u8>,
+}
+
+/// Issues one SPTD Data-Out command from the aligned buffer (the snt.rs
+/// JMicron "NVM Command Set Payload" phase — the only Data-Out in the
+/// codebase). Returns the pass-through outcome; SCSI status is the
+/// caller's decision.
+pub(crate) fn sptd_data_out(
+    handle: HANDLE,
+    cdb: &[u8],
+    payload: &[u8],
+) -> Result<PassThroughOutcome, SgError> {
+    use sg_core::traits::AlignedBuf;
+
+    let data_len = payload.len();
+    // Same layout as [`sptd_data_in`]: the payload rides at DATA_OFFSET of
+    // one aligned buffer, copied in before the ioctl.
+    let mut data = AlignedBuf::new(DATA_OFFSET + data_len, 4096)?;
+    data[DATA_OFFSET..DATA_OFFSET + data_len].copy_from_slice(payload);
+    // SAFETY: DATA_OFFSET is inside the `DATA_OFFSET + data_len` allocation,
+    // which outlives the IOCTL below.
+    let data_buffer = unsafe {
+        (data.as_ptr() as *mut u8)
+            .add(DATA_OFFSET)
+            .cast::<std::ffi::c_void>()
+    };
+    let (cdb_field, cdb_length) = copy_cdb_into(cdb);
+    let mut sptd = SCSI_PASS_THROUGH_DIRECT {
+        Length: std::mem::size_of::<SCSI_PASS_THROUGH_DIRECT>() as u16,
+        ScsiStatus: 0,
+        PathId: 0,
+        TargetId: 0,
+        Lun: 0,
+        CdbLength: cdb_length,
+        SenseInfoLength: SENSE_LEN as u8,
+        DataIn: SCSI_IOCTL_DATA_OUT as u8,
+        DataTransferLength: data_len as u32,
+        TimeOutValue: TIMEOUT_SECS,
+        DataBuffer: data_buffer,
+        SenseInfoOffset: std::mem::size_of::<SCSI_PASS_THROUGH_DIRECT>() as u32,
+        Cdb: cdb_field,
+    };
+    pass_through(handle, &mut sptd)
 }
 
 /// Serializes the SPTD struct into the ioctl input buffer, issues
 /// IOCTL_SCSI_PASS_THROUGH_DIRECT and reads back the echoed struct (SCSI
 /// status) plus the sense data from the ioctl output buffer. Data itself is
 /// transferred directly into `DataBuffer` (the DIRECT part of the IOCTL).
-fn pass_through(
+pub(crate) fn pass_through(
     handle: HANDLE,
     sptd: &mut SCSI_PASS_THROUGH_DIRECT,
 ) -> Result<PassThroughOutcome, SgError> {

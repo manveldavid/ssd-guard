@@ -1,5 +1,6 @@
 //! SSD Guard Windows backend: probe, volume mapping, direct IO, raw read,
-//! native SMART (NVMe + SAT pass-through, DECISIONS.md D6-3).
+//! native SMART (NVMe + SAT pass-through + SNT vendor transports for
+//! NVMe-over-USB bridges, DECISIONS.md D6-3 + revision 4).
 //! Implements the sg-core platform traits with windows-rs (ARCHITECTURE.md).
 //!
 //! Every module is `#[cfg(windows)]`: the crate stays a workspace member on
@@ -17,6 +18,8 @@ pub mod nvme;
 pub mod probe;
 #[cfg(windows)]
 pub mod raw;
+#[cfg(windows)]
+pub mod snt;
 #[cfg(windows)]
 pub mod volume;
 
