@@ -4,6 +4,14 @@
 * text=auto
 
 ###############################################################################
+# ssd-guard: the golden envelope files are compared BYTE-FOR-BYTE against the
+# machine output by the golden tests (src/main.rs mod golden, TESTING.md §3).
+# They must stay LF in the working tree — with core.autocrlf=true a fresh
+# Windows clone otherwise smudges them to CRLF and fails the golden tests.
+###############################################################################
+tests/golden/*.json text eol=lf
+
+###############################################################################
 # Set default behavior for command prompt diff.
 #
 # This is need for earlier builds of msysgit that does not have it on by
