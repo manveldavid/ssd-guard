@@ -1,6 +1,6 @@
 //! LIVE repro harness for the owner report of 2026-12-04 (decline phase 1 →
 //! phase 2 offer → accept → instant exit): the REAL wizard decline branch
-//! over the REAL WindowsFileExt (direct IO, real metadata, real journal,
+//! over the REAL WindowsFileExt (direct IO, real metadata, real pass store,
 //! real report rendering) on a real tempdir fixture. Only the disk probe
 //! (no second physical drive on this machine) and the prompts (scripted)
 //! differ from the owner's session.
@@ -15,12 +15,15 @@ use std::sync::Mutex;
 
 use sg_core::contract::ExitCode;
 use sg_core::error::SgError;
-use sg_core::journal::ResumePolicy;
+use sg_core::passes::PassPhase;
 use sg_core::traits::{
     BusKind, DeviceId, DeviceInfo, DeviceProbe, DiskIdentity, MediaKind, VolumePath,
 };
 use sg_core::verify::{run_verify, VerifyOptions};
-use sg_core::wizard::{run, DiskChoice, Phase1Estimate, Phase2Offer, UiCtx, WizardDeps, WizardUi};
+use sg_core::wizard::{
+    run, DiskChoice, PassDecision, PassOffer, Phase1Estimate, Phase2Offer, UiCtx, WizardDeps,
+    WizardUi,
+};
 use sg_core::MANIFEST_DIR_NAME;
 use sg_win::{WindowsFileExt, WindowsProbe};
 
@@ -74,12 +77,19 @@ impl WizardUi for ScriptedUi {
         Ok(self.phase2)
     }
 
-    fn choose_resume(&self) -> Result<Option<ResumePolicy>, SgError> {
+    fn choose_pass(&self, offer: &PassOffer) -> Result<PassDecision, SgError> {
         self.events
             .lock()
             .expect("events")
-            .push("resume-prompt".into());
-        Ok(None)
+            .push(format!("pass-prompt:{}", offer.phase.as_str()));
+        // The scripted session has no interrupted pass of its own: a verify
+        // continuation offer is answered "start over" (a fresh full pass —
+        // the closest analog of the owner's completed phase 1); a refresh
+        // continuation offer must never be accepted by a script default.
+        Ok(match offer.phase {
+            PassPhase::Verify => PassDecision::Fresh,
+            PassPhase::Refresh => PassDecision::Cancel,
+        })
     }
 
     fn say(&self, line: &str) {
@@ -220,15 +230,27 @@ fn decline_phase1_accepted_phase2_runs_the_real_pass() {
         "the accepted offer must run the pass to its summary: {says:?}"
     );
 
-    // The pass really rewrote: journal removed, manifest stamped.
+    // The pass really rewrote: the coverage record stays in the pass store
+    // and the manifest stamp carries the pass date (one date per pass).
     assert!(
-        !sg_core::journal::Journal::exists(&root),
-        "completed pass removes the journal"
+        sg_core::passes::store_exists(&root),
+        "the completed pass keeps its coverage record"
     );
+    let refresh_state = sg_core::passes::latest_pass(&root, PassPhase::Refresh)
+        .expect("store readable")
+        .expect("the refresh pass is recorded");
+    for rel in ["docs/small.txt", "big.bin"] {
+        assert_eq!(
+            refresh_state.results.get(rel).map(String::as_str),
+            Some("done"),
+            "{rel} is stamped done"
+        );
+    }
     let (header, _) = sg_core::manifest::read_manifest(&manifest_path).expect("manifest readable");
-    assert!(
-        header.last_refreshed.is_some(),
-        "the rewrite stamped last_refreshed"
+    assert_eq!(
+        header.last_refreshed.as_deref(),
+        Some(refresh_state.pass.as_str()),
+        "the stamp carries the pass date"
     );
 
     // The verify-less session report (txt + json) was written.
@@ -367,13 +389,44 @@ fn decline_phase2_full_scale_replicates_the_owner_volume() {
         "every real file was attempted (got {ticks} ticks)"
     );
     assert!(
-        !sg_core::journal::Journal::exists(&root),
-        "completed pass removes the journal"
+        sg_core::passes::store_exists(&root),
+        "the completed pass keeps its coverage record"
+    );
+    // The ghost entries are attempted and end in `recheck` resolutions (they
+    // are gone from disk): every catalog file carries a record, so the pass
+    // is complete and the 2002 real rewrites stamp the schedule date.
+    let refresh_state = sg_core::passes::latest_pass(&root, PassPhase::Refresh)
+        .expect("store readable")
+        .expect("the refresh pass is recorded");
+    let resolutions = refresh_state
+        .results
+        .values()
+        .filter(|result| result.as_str() != "done")
+        .count();
+    assert_eq!(
+        resolutions,
+        572_538 - 2002,
+        "every ghost carries a resolution"
     );
     let (stamped, _) = sg_core::manifest::read_manifest(&manifest_path).expect("manifest readable");
+    assert_eq!(
+        stamped.last_refreshed.as_deref(),
+        Some(refresh_state.pass.as_str()),
+        "2002 rewritten files stamp the pass date"
+    );
+    // The 572 538-entry catalog left the baseline verify pass (2002 stamped)
+    // looking unfinished: the wizard offered the continuation exactly once,
+    // before the phase-1 question (owner requirement 4).
+    assert_eq!(
+        says.iter()
+            .filter(|l| l.starts_with("pass-prompt:verify"))
+            .count(),
+        1,
+        "exactly one verify-continuation offer"
+    );
     assert!(
-        stamped.last_refreshed.is_some(),
-        "2002 rewritten files must stamp the schedule date"
+        ui.said("Найден незавершённый проход"),
+        "the unfinished-pass line was said: {says:?}"
     );
     // The 1970-era files survived the rewrite byte-identically (D1) and the
     // restore put their pre-epoch times back exactly.

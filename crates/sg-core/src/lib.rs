@@ -5,8 +5,8 @@
 pub mod contract;
 pub mod disks;
 pub mod error;
-pub mod journal;
 pub mod manifest;
+pub mod passes;
 pub mod raw;
 pub mod refresh;
 pub mod report;
@@ -21,14 +21,16 @@ pub mod wizard;
 pub use contract::{ExitCode, JsonEnvelope, OutputSettings};
 pub use disks::{build_result, render_table};
 pub use error::SgError;
-pub use journal::{
-    read_entries, resume_plan, Journal, JournalEntry, ResumePolicy, JOURNAL_EXISTS_MSG,
-    JOURNAL_FILE_NAME,
-};
 pub use manifest::{
     hasher, mark_refreshed, mark_verified, open_manifest, read_manifest, write_manifest,
     write_manifest_file, Algorithm, Hasher, ManifestEntry, ManifestHeader, ManifestStatus,
     GENERATOR_ID, MANIFEST_DIR_NAME, MANIFEST_FILE_NAME, SCHEMA_VERSION,
+};
+pub use passes::{
+    detect_unfinished, import_legacy_refresh_journal, latest_pass, pass_facts, passes_path,
+    read_records, store_exists, PassChoice, PassFacts, PassPhase, PassRecord, PassStart, PassState,
+    PassStore, UnfinishedPass, LEGACY_JOURNAL_FILE_NAME, PASSES_FILE_NAME, PASS_EXISTS_MSG,
+    RESULT_DONE,
 };
 pub use raw::{run_raw_read, RawReadDeps, RawReadProgress, RawReadResult, RawReadRun};
 pub use refresh::{

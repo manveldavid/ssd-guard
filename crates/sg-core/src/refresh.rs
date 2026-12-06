@@ -71,18 +71,23 @@
 //!   would). Which files fit is scheduler-dependent; the deterministic part
 //!   is the invariant, not the file set. A stopped pass reports
 //!   [`RefreshRun::stopped_by_wear_guard`] (exit 7 in the CLI);
-//! - journal (REFRESH.md §6, [`crate::journal`]): every `Refreshed` /
-//!   `CorruptedAfterRewrite` file is recorded after its pass
-//!   (`ConcurrentChange` never is — §6). A completed pass removes the
-//!   journal and stamps `last_refreshed` into the manifest — but ONLY when
-//!   at least one file was physically rewritten (owner decision of
-//!   2026-12-03, VERDICT.md: an empty run "nothing to refresh" and a run
-//!   with only skips/rechecks leave the stamp untouched, so the archive is
-//!   not rejuvenated on paper); a wear-guard stop keeps the journal and
-//!   touches no manifest. With a journal present and no [`ResumePolicy`]
-//!   given, the run refuses with [`journal::JOURNAL_EXISTS_MSG`] (UX.md §1:
-//!   subcommands never ask); `Resume` skips already-recorded files, `Fresh`
-//!   starts over. Dry-run never touches the journal or the manifest (zero
+//! - pass store (owner feature "Продолжить", 2026-12-06,
+//!   [`crate::passes`]): every attempted file is recorded right after its
+//!   pass — `done` for `Refreshed` / `CorruptedAfterRewrite` (the bytes were
+//!   physically rewritten; REFRESH.md §6/§7), a resolution (`locked`,
+//!   `recheck`, `concurrent`, …) for every skip. A resolution never blocks
+//!   completion, and a continuation retries files WITHOUT a stamp. The
+//!   store is never removed: it is the coverage record ("проход от <дата>,
+//!   N из M файлов") the next session reads. A completed pass stamps
+//!   `last_refreshed` with the PASS date — but ONLY when at least one file
+//!   was physically rewritten (owner decision of 2026-12-03, VERDICT.md: an
+//!   empty run "nothing to refresh" and a run with only skips/rechecks leave
+//!   the stamp untouched, so the archive is not rejuvenated on paper); a
+//!   wear-guard stop records what it finished and touches no manifest. With
+//!   an unfinished pass present and no [`PassChoice`] given, the run refuses
+//!   with [`passes::PASS_EXISTS_MSG`] (UX.md §1: subcommands never ask);
+//!   `Auto`/`Continue` skip already-stamped files, `Fresh` starts a new pass
+//!   with a new date. Dry-run never touches the store or the manifest (zero
 //!   persistent writes).
 
 use std::collections::{HashMap, HashSet};
@@ -94,8 +99,10 @@ use rayon::prelude::*;
 use serde::Serialize;
 
 use crate::error::SgError;
-use crate::journal::{resume_plan, Journal, ResumePolicy, JOURNAL_EXISTS_MSG};
 use crate::manifest::{self, hasher, Algorithm, ManifestEntry};
+use crate::passes::{
+    self, PassChoice, PassFacts, PassPhase, PassStart, PassStore, PASS_EXISTS_MSG, RESULT_DONE,
+};
 use crate::scanner;
 use crate::traits::{AlignedBuf, FileExtMeta, SkipReason};
 use crate::verify::{VerifyCategory, VerifyResult};
@@ -286,7 +293,7 @@ pub enum RefreshOrder {
 
 /// Run-control knobs of one refresh pass (step 12; REFRESH.md §3, §6, §8,
 /// §10). See the module docs for the exact semantics of every field.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct RefreshOptions {
     /// Rewrite every selected file regardless of age (`--all`).
     pub all: bool,
@@ -311,16 +318,20 @@ pub struct RefreshOptions {
     /// Wear-guard ceiling: written bytes per run (`--max-writes`); `None`
     /// means unlimited.
     pub max_writes: Option<u64>,
-    /// Journal policy when a journal from an interrupted run exists. `None`
-    /// means "no explicit choice": with a journal present the run refuses
-    /// with [`JOURNAL_EXISTS_MSG`] (UX.md §1), without one it starts clean.
-    pub resume: Option<ResumePolicy>,
+    /// Pass-store choice (owner feature "Продолжить", 2026-12-06). `None`
+    /// means "no explicit choice": with an unfinished pass of this phase
+    /// present the run refuses with [`PASS_EXISTS_MSG`] (UX.md §1), without
+    /// one it starts a fresh pass. [`PassChoice::Auto`] continues an
+    /// unfinished pass silently (the CLI `--continue`); [`PassChoice::Fresh`]
+    /// forces a new pass with a new date (`--fresh`); [`PassChoice::Continue`]
+    /// resumes exactly that date (the wizard's «Продолжить»).
+    pub pass: Option<PassChoice>,
 }
 
 impl Default for RefreshOptions {
     /// The documented defaults (REFRESH.md §10): age 6 months, parallel 2,
     /// buffer 4 MiB, oldest-first order, no force, no wear cap, no explicit
-    /// journal policy.
+    /// pass choice.
     fn default() -> Self {
         Self {
             all: false,
@@ -331,7 +342,7 @@ impl Default for RefreshOptions {
             order: RefreshOrder::default(),
             force: false,
             max_writes: None,
-            resume: None,
+            pass: None,
         }
     }
 }
@@ -373,12 +384,21 @@ pub struct RefreshRun {
     /// not stamped (exit 7 in the CLI).
     pub stopped_by_wear_guard: bool,
     /// Targets attempted by this run vs the total number of selected
-    /// targets ("processed X of Y", REFRESH.md §8). Resume-skipped files
-    /// count into the total but not into the attempted count.
+    /// targets ("processed X of Y", REFRESH.md §8). Pass-skipped files
+    /// (stamped by the continued pass) count into the total but not into the
+    /// attempted count.
     pub processed_of_total: (usize, usize),
-    /// The run resumed a previous interrupted pass (the journal existed and
-    /// [`ResumePolicy::Resume`] was given).
+    /// The run continued a previous interrupted pass (an unfinished pass was
+    /// detected and [`PassChoice::Auto`]/[`PassChoice::Continue`] was given).
+    /// The field name predates the 2026-12-06 pass store and is part of the
+    /// machine contract; it now means "continued the earlier pass".
     pub journal_used_resume: bool,
+    /// Pass-store coverage of this run (owner feature of 2026-12-06):
+    /// "проход от <дата>, N из M файлов". `None` for a dry-run (no store).
+    /// Skipped from the machine JSON when absent, so the golden envelopes
+    /// of store-less runs stay byte-identical.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pass: Option<PassFacts>,
 }
 
 /// The expectation a file must still satisfy at refresh time (REFRESH.md §2
@@ -730,40 +750,110 @@ pub fn refresh_targets(
     }
     let total = targets.len();
 
-    // Journal phase (REFRESH.md §6) — skipped entirely by dry-run, which
-    // performs zero persistent writes.
+    // Pass store (owner feature "Продолжить", 2026-12-06) — skipped
+    // entirely by dry-run, which performs zero persistent writes.
     let mut journal_used_resume = false;
     let mut already_done: HashSet<String> = HashSet::new();
-    let journal = if options.dry_run {
-        None
-    } else {
-        let existed = Journal::exists(&deps.root);
-        if existed && options.resume.is_none() {
-            // UX.md §1: subcommands never ask questions — refuse instead.
-            return Err(SgError::InvalidArgs(JOURNAL_EXISTS_MSG.to_owned()));
-        }
-        journal_used_resume = existed && options.resume == Some(ResumePolicy::Resume);
-        let journal = Journal::open(
+    let mut store: Option<PassStore> = None;
+    let mut pass_date = String::new();
+    if !options.dry_run {
+        // Choice resolution: None is the strict CLI form (an unfinished pass
+        // REFUSES — the caller must have passed --continue/--fresh); Auto
+        // continues one silently; Fresh starts a new pass with a new date;
+        // Continue(date) resumes exactly that pass. The catalog is the
+        // manifest entry list.
+        let catalog_paths: Vec<String> = deps
+            .manifest_entries
+            .iter()
+            .map(|entry| entry.path.clone())
+            .collect();
+        let (date, start) = match &options.pass {
+            None => {
+                match passes::detect_unfinished(&deps.root, PassPhase::Refresh, &catalog_paths)? {
+                    Some(_) => return Err(SgError::InvalidArgs(PASS_EXISTS_MSG.to_owned())),
+                    None => (passes::now_stamp(), PassStart::Fresh),
+                }
+            }
+            Some(PassChoice::Auto) => {
+                match passes::detect_unfinished(&deps.root, PassPhase::Refresh, &catalog_paths)? {
+                    Some(found) => (found.pass, PassStart::Continue),
+                    None => (passes::now_stamp(), PassStart::Fresh),
+                }
+            }
+            Some(PassChoice::Fresh) => (passes::now_stamp(), PassStart::Fresh),
+            Some(PassChoice::Continue(date)) => (date.clone(), PassStart::Continue),
+        };
+        journal_used_resume = start == PassStart::Continue;
+        pass_date = date;
+        store = Some(PassStore::open(
             &deps.root,
-            if journal_used_resume {
-                ResumePolicy::Resume
-            } else {
-                ResumePolicy::Fresh
-            },
-        )?;
+            PassPhase::Refresh,
+            &pass_date,
+            start,
+        )?);
+        // Continuation: files already stamped for this pass date are done —
+        // the SAME pass X continues with the SAME date (owner requirement
+        // 4). Resolutions are retried (a lock may have been released).
         if journal_used_resume {
-            let entries = journal.entries()?;
-            let rels: Vec<String> = targets.iter().map(|(rel, _)| (*rel).to_owned()).collect();
-            let (done, _pending) = resume_plan(&entries, &rels);
-            already_done = done;
+            already_done = passes::stamped_paths(&deps.root, PassPhase::Refresh, &pass_date)?;
         }
-        Some(journal)
-    };
+        // Policy resolutions at pass start: a catalog file this pass
+        // deliberately does not target gets a record, so it never blocks
+        // completion (owner clarification в). The code names the reason:
+        // corrupted files are excluded (D5) unless --force, changed/new
+        // entries have no stable baseline to re-verify against, locked and
+        // scanner-skipped entries cannot be attempted, matched entries
+        // outside the age filter are out of this pass's scope.
+        //
+        // A CONTINUATION never clobbers: the interrupted sub-run's records
+        // stand — a `done` stamp of an already rewritten file must survive a
+        // narrower re-run scope (otherwise `refresh --continue` without
+        // `--all` would overwrite the stamp with `filtered` and the
+        // coverage figure would lose the rewritten file), and an old
+        // resolution is the reason the file was left for the retry.
+        if let Some(opened) = &store {
+            let targeted: HashSet<&str> = targets.iter().map(|(rel, _)| *rel).collect();
+            let by_path: HashMap<&str, VerifyCategory> = verify
+                .files
+                .iter()
+                .map(|file| (file.rel_path.as_str(), file.category.clone()))
+                .collect();
+            let already_recorded: HashSet<String> = if journal_used_resume {
+                passes::pass_state(&deps.root, PassPhase::Refresh, &pass_date)?
+                    .results
+                    .into_keys()
+                    .collect()
+            } else {
+                HashSet::new()
+            };
+            for entry in deps.manifest_entries {
+                if targeted.contains(entry.path.as_str()) || already_recorded.contains(&entry.path)
+                {
+                    continue;
+                }
+                let code = match by_path.get(entry.path.as_str()) {
+                    Some(VerifyCategory::Corrupted) => "corrupted".to_owned(),
+                    Some(VerifyCategory::Locked) => "locked".to_owned(),
+                    Some(VerifyCategory::New) => "new".to_owned(),
+                    Some(VerifyCategory::Changed) => "changed".to_owned(),
+                    Some(VerifyCategory::Skipped(reason)) => {
+                        format!("skipped:{}", reason.code())
+                    }
+                    // Matched-but-filtered, or a catalog file the (joined)
+                    // verify result does not know: out of this pass's scope.
+                    Some(VerifyCategory::Matched) | None => "filtered".to_owned(),
+                };
+                opened.record(&entry.path, &code)?;
+            }
+        }
+    }
 
-    let mut pending: Vec<(&str, &RefreshTarget)> = targets
-        .into_iter()
+    let pending: Vec<(&str, &RefreshTarget)> = targets
+        .iter()
+        .copied()
         .filter(|(rel, _)| !already_done.contains(*rel))
         .collect();
+    let mut pending = pending;
     order_targets(&mut pending, options.order);
 
     let planned_bytes: u64 = pending.iter().map(|(_, target)| target.size).sum();
@@ -778,8 +868,7 @@ pub fn refresh_targets(
     let reserved = AtomicU64::new(0);
     let attempted = AtomicUsize::new(0);
     let guard_hit = AtomicBool::new(false);
-    let journal_ref = journal.as_ref();
-    let marked_at = jiff::Timestamp::now();
+    let store_ref = store.as_ref();
 
     // Own pool with exactly `parallel` workers (REFRESH.md §3): one aligned
     // buffer per worker, allocated per file inside `refresh_file` — the RAM
@@ -850,18 +939,16 @@ pub fn refresh_targets(
                     {
                         reserved.fetch_sub(size, Ordering::SeqCst);
                     }
-                    // Journal (REFRESH.md §6/§7): a fully rewritten file is
-                    // recorded — including CorruptedAfterRewrite (it was
-                    // rewritten with its own bytes); ConcurrentChange and every
-                    // skip/recheck are not.
-                    if matches!(
-                        result.outcome,
-                        RefreshOutcome::Refreshed { .. }
-                            | RefreshOutcome::CorruptedAfterRewrite { .. }
-                    ) {
-                        if let Some(journal) = journal_ref {
-                            journal.mark_done(rel, result.outcome.bytes_written(), marked_at)?;
-                        }
+                    // Pass store (owner feature of 2026-12-06, the §6/§7
+                    // semantics): a fully rewritten file is stamped `done` —
+                    // including CorruptedAfterRewrite (it was rewritten with
+                    // its own bytes) — IMMEDIATELY after its pass, so an
+                    // interruption loses at most the current file. Every
+                    // skip/recheck/concurrent-change gets a resolution that
+                    // never blocks completion and is retried on
+                    // continuation.
+                    if let Some(store) = store_ref {
+                        store.record(rel, &refresh_record_code(&result.outcome))?;
                     }
                     let progress_bytes = match result.outcome {
                         RefreshOutcome::WouldRefresh { bytes_planned } => bytes_planned,
@@ -883,28 +970,43 @@ pub fn refresh_targets(
         bytes_written: wear_counter.load(Ordering::SeqCst),
     };
 
-    // Finalization: a completed pass removes the journal and stamps the
-    // manifest; a wear-guard stop keeps the journal and touches nothing
-    // ("manifest only on full success"); dry-run has neither. The stamp
-    // additionally requires at least one file PHYSICALLY rewritten (owner
-    // decision of 2026-12-03, VERDICT.md): an empty run ("nothing to
-    // refresh") and a run where every file ended in a skip/recheck must not
-    // rejuvenate the archive on paper (the stamp suppresses verdict rule 4).
+    // Finalization: a wear-guard stop leaves the store as is — the stamps
+    // ARE the continuation progress — and touches no manifest ("manifest
+    // only on full success"). The store itself is NEVER removed on success:
+    // it is the coverage record the next session reads ("проход от <дата>,
+    // N из M файлов", owner requirement 5). The manifest stamp additionally
+    // requires at least one file PHYSICALLY rewritten (owner decision of
+    // 2026-12-03, VERDICT.md) and carries the PASS date (owner requirement
+    // 2), not the wall-clock time of the end.
     let any_rewritten = results.iter().any(|result| {
         matches!(
             result.outcome,
             RefreshOutcome::Refreshed { .. } | RefreshOutcome::CorruptedAfterRewrite { .. }
         )
     });
-    if let Some(journal) = journal {
-        if !stopped_by_wear_guard {
-            journal.finish_and_remove()?;
+    // Coverage facts against the manifest catalog (None for a dry-run).
+    let pass_facts_value: Option<PassFacts> = match &store {
+        Some(_) => {
+            let catalog: Vec<String> = deps
+                .manifest_entries
+                .iter()
+                .map(|entry| entry.path.clone())
+                .collect();
+            Some(passes::pass_facts(
+                &passes::pass_state(&deps.root, PassPhase::Refresh, &pass_date)?,
+                &catalog,
+            ))
         }
-    }
-    if !options.dry_run && !stopped_by_wear_guard && any_rewritten {
+        None => None,
+    };
+    let pass_complete = pass_facts_value
+        .as_ref()
+        .is_some_and(|facts| facts.complete);
+    if !options.dry_run && !stopped_by_wear_guard && any_rewritten && pass_complete {
         if let Some(manifest_path) = &deps.manifest_path {
             if manifest_path.exists() {
-                manifest::mark_refreshed(manifest_path, jiff::Timestamp::now())?;
+                let parsed: jiff::Timestamp = pass_date.parse().expect("pass date is RFC3339");
+                manifest::mark_refreshed(manifest_path, parsed)?;
             }
         }
     }
@@ -915,7 +1017,29 @@ pub fn refresh_targets(
         stopped_by_wear_guard,
         processed_of_total: (attempted.load(Ordering::Relaxed), total),
         journal_used_resume,
+        pass: pass_facts_value,
     })
+}
+
+/// Pass-store record code of a refresh outcome (owner feature of
+/// 2026-12-06): `Refreshed` and `CorruptedAfterRewrite` stamp `done` — the
+/// bytes were physically rewritten (REFRESH.md §6/§7); every skip, recheck
+/// and concurrent-change is a resolution that never blocks completion and is
+/// retried by a continuation (no stamp). `WouldRefresh` never reaches the
+/// store (a dry-run has none).
+fn refresh_record_code(outcome: &RefreshOutcome) -> String {
+    match outcome {
+        RefreshOutcome::Refreshed { .. } | RefreshOutcome::CorruptedAfterRewrite { .. } => {
+            RESULT_DONE.to_owned()
+        }
+        RefreshOutcome::Recheck => "recheck".to_owned(),
+        RefreshOutcome::Skipped(SkipReason::Locked) => "locked".to_owned(),
+        RefreshOutcome::Skipped(SkipReason::ReadOnlyAttr) => "readonly".to_owned(),
+        RefreshOutcome::Skipped(SkipReason::Empty) => "empty".to_owned(),
+        RefreshOutcome::Skipped(reason) => format!("skipped:{}", reason.code()),
+        RefreshOutcome::ConcurrentChange => "concurrent".to_owned(),
+        RefreshOutcome::WouldRefresh { .. } => RESULT_DONE.to_owned(),
+    }
 }
 
 /// Shared progress counters between the pool workers and the caller's sink
@@ -1024,11 +1148,11 @@ pub fn render_summary(run: &RefreshRun) -> String {
         ));
     }
     if run.journal_used_resume {
-        lines.push("Resumed from the journal of an interrupted run".to_owned());
+        lines.push("Continued the earlier interrupted pass".to_owned());
     }
     if run.stopped_by_wear_guard {
         lines.push(
-            "Stopped by wear guard (--max-writes): rerun with --resume to continue".to_owned(),
+            "Stopped by wear guard (--max-writes): rerun with --continue to resume".to_owned(),
         );
     }
     lines.join("\n")
@@ -1090,13 +1214,22 @@ fn skipped_reason(rel_path: &str, reason: SkipReason) -> RefreshFileResult {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::journal::read_entries;
+    use crate::passes::{self, PassChoice, PassStart, RESULT_DONE};
     use crate::traits::{BasicInfo, DirectFile, RawFileHandle, SymlinkCheck, TailFile};
     use std::collections::HashSet;
     use std::fs;
     use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
     use tempfile::TempDir;
+
+    /// Refresh records of the store (phase Refresh only), in file order.
+    fn refresh_records(dir: &TempDir) -> Vec<crate::passes::PassRecord> {
+        passes::read_records(&passes::passes_path(dir.path()))
+            .expect("store readable")
+            .into_iter()
+            .filter(|record| record.phase == PassPhase::Refresh)
+            .collect()
+    }
 
     // ---- mock platform backend -------------------------------------------
 
@@ -1833,8 +1966,8 @@ mod tests {
         assert_eq!(run.processed_of_total, (2, 2));
         assert!(!run.stopped_by_wear_guard);
         assert!(!run.journal_used_resume);
-        // The completed pass removed the journal.
-        assert!(!Journal::exists(dir.path()));
+        // The completed pass leaves its coverage record in the store.
+        assert!(passes::store_exists(dir.path()));
 
         // all = true ignores the age filter: d.bin joins, still sorted.
         let run_all = refresh_targets(
@@ -1867,6 +2000,8 @@ mod tests {
             writes_before, 5,
             "two real runs: 2 + 3 small files, one tail write each"
         );
+        // A dry-run adds no records to the store the real runs created.
+        let records_before_dry = refresh_records(&dir);
         let dry = refresh_targets(
             &files,
             &deps(&dir, &ext, &entries, None),
@@ -1886,7 +2021,10 @@ mod tests {
             .all(|r| r.outcome == RefreshOutcome::WouldRefresh { bytes_planned: 100 }));
         assert_eq!(dry.wear.bytes_written, 0);
         assert_eq!(dry.processed_of_total, (2, 2));
-        assert!(!Journal::exists(dir.path()), "dry-run creates no journal");
+        assert!(
+            refresh_records(&dir) == records_before_dry,
+            "dry-run writes nothing"
+        );
         let device = ext.device.lock().expect("device");
         assert_eq!(
             device.bulk_writes + device.tail_writes,
@@ -2046,8 +2184,8 @@ mod tests {
             "old.bin",
             "oldest-first: the coldest file wins the budget"
         );
-        // The stopped pass keeps the journal for a resume run.
-        assert!(Journal::exists(dir.path()));
+        // The stopped pass keeps its stamps in the store for a resume run.
+        assert!(passes::store_exists(dir.path()));
     }
 
     #[test]
@@ -2107,7 +2245,10 @@ mod tests {
         assert!(!run.stopped_by_wear_guard);
         assert_eq!(run.processed_of_total, (2, 2));
         assert_eq!(run.wear.bytes_written, 200);
-        assert!(!Journal::exists(dir.path()), "completed → journal removed");
+        assert!(
+            passes::store_exists(dir.path()),
+            "the coverage record stays"
+        );
 
         // The cap exactly equals the first file: the second file's
         // reservation would exceed it (reserved 100 + size 100 > 100) and is
@@ -2131,7 +2272,7 @@ mod tests {
         assert_eq!(stopped.processed_of_total, (1, 2));
         assert_eq!(stopped.results.len(), 1);
         assert_eq!(stopped.wear.bytes_written, 100);
-        assert!(Journal::exists(dir.path()), "stopped → journal kept");
+        assert!(passes::store_exists(dir.path()), "stopped → stamps kept");
     }
 
     #[test]
@@ -2167,7 +2308,7 @@ mod tests {
         assert_eq!(run.results.len(), 0);
         assert_eq!(run.wear.bytes_written, 0, "not a single byte written");
         assert_eq!(ext.device.lock().expect("device").direct_opens, 0);
-        assert!(Journal::exists(dir.path()), "stopped → journal kept");
+        assert!(passes::store_exists(dir.path()), "stopped → stamps kept");
     }
 
     #[test]
@@ -2212,9 +2353,17 @@ mod tests {
             run.results[0].rel_path
         );
         assert_eq!(run.wear.bytes_written, 100, "wear == budget, never above");
-        let journaled = read_entries(&Journal::journal_path(dir.path())).expect("journal");
-        assert_eq!(journaled.len(), 1, "only the written file is journaled");
-        assert_eq!(journaled[0].path, run.results[0].rel_path);
+        let records = refresh_records(&dir);
+        let done: Vec<&str> = records
+            .iter()
+            .filter(|record| record.result == RESULT_DONE)
+            .map(|record| record.path.as_str())
+            .collect();
+        assert_eq!(
+            done,
+            [run.results[0].rel_path.as_str()],
+            "only the written file is stamped"
+        );
     }
 
     #[test]
@@ -2259,13 +2408,20 @@ mod tests {
             RefreshOutcome::Refreshed { bytes_written: 100 }
         ));
         assert_eq!(run.wear.bytes_written, 100);
-        // The pass completed → journal removed, only the write is journaled
-        // while it lived.
-        assert!(!Journal::exists(dir.path()));
+        // The pass completed; the store keeps the coverage record: the
+        // locked file's resolution plus the written file's stamp.
+        assert!(passes::store_exists(dir.path()));
+        let records = refresh_records(&dir);
+        assert!(records
+            .iter()
+            .any(|r| r.path == "locked.bin" && r.result == "locked"));
+        assert!(records
+            .iter()
+            .any(|r| r.path == "writable.bin" && r.result == RESULT_DONE));
     }
 
     #[test]
-    fn journal_policies_refuse_resume_and_fresh_start() {
+    fn pass_policies_refuse_continue_and_fresh_start() {
         let (dir, files, entries) = selection_fixture();
         let options_base = RefreshOptions {
             all: true,
@@ -2274,29 +2430,40 @@ mod tests {
             ..RefreshOptions::default()
         };
 
-        // A journal from an interrupted run exists.
+        // An interrupted pass X left its stamps behind: a.bin done, the rest
+        // of the catalog unrecorded.
+        let stamp = passes::now_stamp();
         {
-            let stale = Journal::open(dir.path(), ResumePolicy::Fresh).expect("open stale");
-            stale
-                .mark_done("a.bin", 100, jiff::Timestamp::now())
-                .expect("mark stale");
+            let stale = crate::passes::PassStore::open(
+                dir.path(),
+                PassPhase::Refresh,
+                &stamp,
+                PassStart::Fresh,
+            )
+            .expect("open store stub");
+            stale.record("a.bin", RESULT_DONE).expect("record a.bin");
         }
-        assert!(Journal::exists(dir.path()));
+        let catalog: Vec<String> = entries.iter().map(|e| e.path.clone()).collect();
+        let found = passes::detect_unfinished(dir.path(), PassPhase::Refresh, &catalog)
+            .expect("detect")
+            .expect("unfinished pass X");
+        assert_eq!(found.stamped, 1);
+        assert_eq!(found.total, catalog.len() as u64);
 
-        // No explicit policy → refusal with the contract message (UX.md §1).
+        // No explicit choice → refusal with the contract message (UX.md §1).
         let ext = MockExt::new();
         let refused = refresh_targets(
             &files,
             &deps(&dir, &ext, &entries, None),
-            options_base,
+            options_base.clone(),
             None,
         );
         match refused {
             Err(SgError::InvalidArgs(message)) => {
-                assert_eq!(message, JOURNAL_EXISTS_MSG);
-                assert_eq!(message, "journal exists: pass --resume or --fresh");
+                assert_eq!(message, PASS_EXISTS_MSG);
+                assert_eq!(message, "unfinished pass found: pass --continue or --fresh");
             }
-            other => panic!("expected the journal-exists refusal, got {other:?}"),
+            other => panic!("expected the unfinished-pass refusal, got {other:?}"),
         }
         assert_eq!(
             ext.device.lock().expect("device").direct_opens,
@@ -2304,45 +2471,69 @@ mod tests {
             "the refusal must happen before any file is touched"
         );
 
-        // --resume: a.bin is already done and skipped; the rest refreshes;
-        // the run completes and removes the journal.
-        let ext_resume = MockExt::new();
-        let resumed = refresh_targets(
+        // --continue: a.bin is already stamped and skipped; the rest
+        // refreshes under the SAME pass date X; the coverage record stays.
+        let ext_continue = MockExt::new();
+        let continued = refresh_targets(
             &files,
-            &deps(&dir, &ext_resume, &entries, None),
+            &deps(&dir, &ext_continue, &entries, None),
             RefreshOptions {
-                resume: Some(ResumePolicy::Resume),
-                ..options_base
+                pass: Some(PassChoice::Continue(found.pass.clone())),
+                ..options_base.clone()
             },
             None,
         )
-        .expect("resume run");
-        assert!(resumed.journal_used_resume);
-        let rels: Vec<&str> = resumed
+        .expect("continue run");
+        assert!(continued.journal_used_resume);
+        let rels: Vec<&str> = continued
             .results
             .iter()
             .map(|r| r.rel_path.as_str())
             .collect();
-        assert_eq!(rels, ["d.bin", "f.bin"], "a.bin was already done");
-        assert_eq!(resumed.processed_of_total, (2, 3));
-        assert!(!Journal::exists(dir.path()), "completed resume removes it");
+        assert_eq!(rels, ["d.bin", "f.bin"], "a.bin was already stamped");
+        assert_eq!(continued.processed_of_total, (2, 3));
+        assert!(
+            passes::store_exists(dir.path()),
+            "the coverage record stays"
+        );
+        let state =
+            passes::pass_state(dir.path(), PassPhase::Refresh, &found.pass).expect("read pass X");
+        for rel in ["a.bin", "b.bin", "d.bin", "f.bin"] {
+            assert!(
+                state.results.contains_key(rel),
+                "every catalog file carries a record of pass X: {rel}"
+            );
+        }
 
-        // --fresh: the stale mark is discarded, a.bin is redone.
+        // --fresh: pass X is compacted away, a.bin is redone under a new
+        // date.
         let ext_fresh = MockExt::new();
         let fresh = refresh_targets(
             &files,
             &deps(&dir, &ext_fresh, &entries, None),
             RefreshOptions {
-                resume: Some(ResumePolicy::Fresh),
-                ..options_base
+                pass: Some(PassChoice::Fresh),
+                ..options_base.clone()
             },
             None,
         )
         .expect("fresh run");
         assert!(!fresh.journal_used_resume);
         let rels_f: Vec<&str> = fresh.results.iter().map(|r| r.rel_path.as_str()).collect();
-        assert_eq!(rels_f, ["a.bin", "d.bin", "f.bin"]);
-        assert!(!Journal::exists(dir.path()));
+        assert_eq!(rels_f, ["a.bin", "d.bin", "f.bin"], "a.bin is redone");
+        let fresh_state = passes::latest_pass(dir.path(), PassPhase::Refresh)
+            .expect("read")
+            .expect("pass");
+        assert_ne!(
+            fresh_state.pass, stamp,
+            "a fresh pass runs under a new date"
+        );
+        // Pass X's records were compacted away: nothing is left under X.
+        let state_x = passes::pass_state(dir.path(), PassPhase::Refresh, &stamp).expect("read X");
+        assert!(
+            state_x.results.is_empty(),
+            "pass X's records were compacted away"
+        );
     }
 
     #[test]
@@ -2389,9 +2580,10 @@ mod tests {
         assert!(stopped.stopped_by_wear_guard);
         let (header_after, _) = crate::manifest::read_manifest(&manifest_path).expect("read");
         assert_eq!(header_after.last_refreshed, None, "no stamp on a stop");
-        assert!(Journal::exists(dir.path()));
+        assert!(passes::store_exists(dir.path()));
 
-        // The resume run completes: journal removed, manifest stamped.
+        // The resume run completes: the SAME pass continues (Auto), the
+        // coverage record stays, the manifest is stamped with the pass date.
         let ext2 = MockExt::new();
         let resumed = refresh_targets(
             &files,
@@ -2400,7 +2592,7 @@ mod tests {
                 all: true,
                 order: RefreshOrder::Path,
                 parallel: 1,
-                resume: Some(ResumePolicy::Resume),
+                pass: Some(PassChoice::Auto),
                 buffer_mib: 1,
                 ..RefreshOptions::default()
             },
@@ -2410,7 +2602,10 @@ mod tests {
         assert!(resumed.journal_used_resume);
         assert_eq!(resumed.results.len(), 1, "only two.bin was pending");
         assert_eq!(resumed.processed_of_total, (1, 2));
-        assert!(!Journal::exists(dir.path()));
+        assert!(
+            passes::store_exists(dir.path()),
+            "the coverage record stays"
+        );
         let (header_done, _) = crate::manifest::read_manifest(&manifest_path).expect("read 2");
         assert!(
             header_done.last_refreshed.is_some(),
@@ -2436,6 +2631,185 @@ mod tests {
         )
         .expect("run without a manifest");
         assert_eq!(no_stamp.results.len(), 1);
+    }
+
+    #[test]
+    fn wear_guard_stop_mid_continuation_keeps_stamps_and_the_next_finishes_under_x() {
+        // Owner requirement of 2026-12-06: a continuation interrupted by the
+        // wear guard keeps its stamps (the exit-7 semantics — the stamps ARE
+        // the continuation progress), and the second continuation finishes
+        // the SAME pass X, stamping last_refreshed with X.
+        let dir = tempfile::tempdir().expect("tempdir");
+        for name in ["a.bin", "b.bin", "c.bin"] {
+            fs::write(dir.path().join(name), pattern(100)).expect("fixture");
+        }
+        let entries = entries_for(&dir, &["a.bin", "b.bin", "c.bin"]);
+        let files = matched_result(&["a.bin", "b.bin", "c.bin"]);
+        let manifest_path = dir.path().join("manifest.jsonl");
+        let header = crate::manifest::ManifestHeader {
+            v: crate::manifest::SCHEMA_VERSION,
+            algorithm: Algorithm::Blake3,
+            identity: crate::traits::DiskIdentity {
+                serial: "TEST".to_owned(),
+                size_bytes: None,
+                label: None,
+            },
+            created: "2026-06-01T00:00:00Z".to_owned(),
+            last_verified: Some("2026-06-01T00:00:00Z".to_owned()),
+            last_refreshed: None,
+            generator: crate::manifest::GENERATOR_ID.to_owned(),
+        };
+        crate::manifest::write_manifest_file(&manifest_path, &header, &entries)
+            .expect("seed manifest");
+
+        // Interrupted pass X: a.bin was rewritten before the interruption.
+        let pass_x = "2027-01-01T00:00:00Z";
+        {
+            let seed = PassStore::open(dir.path(), PassPhase::Refresh, pass_x, PassStart::Fresh)
+                .expect("seed store");
+            seed.record("a.bin", RESULT_DONE).expect("record a.bin");
+        }
+
+        // Continuation 1 with a one-file wear budget (order Path, parallel 1):
+        // b.bin is rewritten, c.bin is refused, the pass stops (exit 7).
+        let ext = MockExt::new();
+        let stopped = refresh_targets(
+            &files,
+            &deps(&dir, &ext, &entries, Some(manifest_path.clone())),
+            RefreshOptions {
+                all: true,
+                order: RefreshOrder::Path,
+                parallel: 1,
+                max_writes: Some(100),
+                buffer_mib: 1,
+                pass: Some(PassChoice::Continue(pass_x.to_owned())),
+                ..RefreshOptions::default()
+            },
+            None,
+        )
+        .expect("stopped continuation");
+        assert!(stopped.stopped_by_wear_guard, "exit-7 semantics");
+        assert!(stopped.journal_used_resume, "a continuation of pass X");
+        assert_eq!(stopped.processed_of_total, (1, 3));
+        assert_eq!(stopped.results.len(), 1);
+        assert_eq!(stopped.results[0].rel_path, "b.bin");
+        assert_eq!(stopped.wear.bytes_written, 100);
+        // A stopped pass touches no manifest.
+        let (after_stop, _) = crate::manifest::read_manifest(&manifest_path).expect("read");
+        assert_eq!(after_stop.last_refreshed, None, "no stamp on a stop");
+        // The stamps survived: a (seed) + b (this run); c is unrecorded.
+        let state = passes::pass_state(dir.path(), PassPhase::Refresh, pass_x).expect("read X");
+        assert_eq!(
+            state.results.get("a.bin").map(String::as_str),
+            Some(RESULT_DONE)
+        );
+        assert_eq!(
+            state.results.get("b.bin").map(String::as_str),
+            Some(RESULT_DONE)
+        );
+        assert_eq!(state.results.len(), 2, "c.bin was never attempted");
+        assert_eq!(
+            stopped
+                .pass
+                .as_ref()
+                .map(|facts| (facts.stamped, facts.total, facts.complete)),
+            Some((2, 3, false)),
+            "the coverage facts report the interrupted continuation"
+        );
+
+        // Continuation 2 finishes the SAME pass X: only c.bin is pending,
+        // the pass completes, last_refreshed becomes X exactly.
+        let ext2 = MockExt::new();
+        let finished = refresh_targets(
+            &files,
+            &deps(&dir, &ext2, &entries, Some(manifest_path.clone())),
+            RefreshOptions {
+                all: true,
+                order: RefreshOrder::Path,
+                parallel: 1,
+                buffer_mib: 1,
+                pass: Some(PassChoice::Continue(pass_x.to_owned())),
+                ..RefreshOptions::default()
+            },
+            None,
+        )
+        .expect("final continuation");
+        assert!(!finished.stopped_by_wear_guard);
+        assert!(finished.journal_used_resume);
+        assert_eq!(finished.results.len(), 1);
+        assert_eq!(finished.results[0].rel_path, "c.bin");
+        assert_eq!(finished.processed_of_total, (1, 3));
+        let facts = finished.pass.expect("facts");
+        assert_eq!(facts.date, pass_x);
+        assert_eq!((facts.stamped, facts.total), (3, 3));
+        assert!(facts.complete);
+        let (after_finish, _) = crate::manifest::read_manifest(&manifest_path).expect("read 2");
+        assert_eq!(
+            after_finish.last_refreshed.as_deref(),
+            Some(pass_x),
+            "last_refreshed = the pass date X (owner requirement 2)"
+        );
+    }
+
+    #[test]
+    fn narrow_continuation_never_clobbers_the_pass_records() {
+        // `refresh --continue` keeps the caller's selection flags: with the
+        // default age filter (the fixture files are young) NOTHING is a
+        // target. The continuation must still respect the interrupted
+        // sub-run's records: the rewritten file keeps its `done` stamp, and
+        // only the unrecorded files get `filtered` resolutions.
+        let dir = tempfile::tempdir().expect("tempdir");
+        for name in ["a.bin", "b.bin", "c.bin"] {
+            fs::write(dir.path().join(name), pattern(100)).expect("fixture");
+        }
+        let entries = entries_for(&dir, &["a.bin", "b.bin", "c.bin"]);
+        let files = matched_result(&["a.bin", "b.bin", "c.bin"]);
+
+        // Interrupted pass X: a.bin was rewritten before the interruption.
+        let pass_x = "2027-01-01T00:00:00Z";
+        {
+            let seed = PassStore::open(dir.path(), PassPhase::Refresh, pass_x, PassStart::Fresh)
+                .expect("seed store");
+            seed.record("a.bin", RESULT_DONE).expect("record a.bin");
+        }
+
+        let ext = MockExt::new();
+        let run = refresh_targets(
+            &files,
+            &deps(&dir, &ext, &entries, None),
+            RefreshOptions {
+                order: RefreshOrder::Path,
+                buffer_mib: 1,
+                pass: Some(PassChoice::Continue(pass_x.to_owned())),
+                ..RefreshOptions::default()
+            },
+            None,
+        )
+        .expect("narrow continuation");
+        assert!(run.journal_used_resume);
+        assert!(
+            run.results.is_empty(),
+            "young files are outside the default age filter"
+        );
+        assert_eq!(run.wear.bytes_written, 0);
+        // a.bin keeps its done stamp; b/c are freshly filtered.
+        let state = passes::pass_state(dir.path(), PassPhase::Refresh, pass_x).expect("read X");
+        assert_eq!(
+            state.results.get("a.bin").map(String::as_str),
+            Some(RESULT_DONE),
+            "the stamp survives the narrower scope"
+        );
+        assert_eq!(
+            state.results.get("b.bin").map(String::as_str),
+            Some("filtered")
+        );
+        assert_eq!(
+            state.results.get("c.bin").map(String::as_str),
+            Some("filtered")
+        );
+        // Coverage: 1 rewritten of 3, the pass is complete.
+        let facts = run.pass.expect("facts");
+        assert_eq!((facts.stamped, facts.total, facts.complete), (1, 3, true));
     }
 
     #[test]
@@ -2482,7 +2856,10 @@ mod tests {
         assert_eq!(empty.results.len(), 0);
         assert_eq!(empty.processed_of_total, (0, 0));
         assert_eq!(empty.wear.bytes_written, 0);
-        assert!(!Journal::exists(dir.path()));
+        assert!(
+            passes::store_exists(dir.path()),
+            "the coverage record stays"
+        );
         let (after_empty, _) = crate::manifest::read_manifest(&manifest_path).expect("read");
         assert_eq!(
             after_empty.last_refreshed, None,
@@ -2548,9 +2925,27 @@ mod tests {
             .find(|r| r.rel_path == "live.bin")
             .expect("live.bin result");
         assert_eq!(live.outcome, RefreshOutcome::ConcurrentChange);
-        // The pass "completed" (every target attempted), so the journal is
-        // removed — but the concurrent-change file was never recorded in it.
-        assert!(!Journal::exists(dir.path()));
+        // The pass "completed" (every target attempted); the store keeps a
+        // resolution for the concurrent-change file — it never blocks
+        // completion, but it carries no stamp, so a continuation retries it.
+        assert!(passes::store_exists(dir.path()));
+        let records = refresh_records(&dir);
+        let live_records: Vec<&str> = records
+            .iter()
+            .filter(|record| record.path == "live.bin")
+            .map(|record| record.result.as_str())
+            .collect();
+        assert_eq!(live_records, ["concurrent"]);
+        let concurrent_records: Vec<&str> = records
+            .iter()
+            .filter(|record| record.path == "live.bin" || record.path == "calm.bin")
+            .map(|record| record.result.as_str())
+            .collect();
+        assert_eq!(
+            concurrent_records,
+            ["concurrent", "concurrent"],
+            "every attempted-but-unchanged file carries a resolution"
+        );
     }
 
     #[test]
@@ -2632,6 +3027,7 @@ mod tests {
             stopped_by_wear_guard: false,
             processed_of_total: (2, 2),
             journal_used_resume: false,
+            pass: None,
         };
         assert_eq!(
             serde_json::to_string(&run).unwrap(),
@@ -2683,12 +3079,16 @@ mod tests {
             stopped_by_wear_guard: true,
             processed_of_total: (1, 2),
             journal_used_resume: false,
+            pass: None,
         };
         let text = render_summary(&run);
         assert!(text.contains("Refresh: 1 refreshed, 0 corrupt-after-rewrite, 1 skipped, 0 recheck, 0 concurrent-change"));
         assert!(text.contains("Written 1.5 kB; processed 1 of 2"));
         assert!(text.contains("Stopped by wear guard"));
-        assert!(!text.contains("Resumed"));
+        assert!(
+            text.contains("--continue"),
+            "the resume hint names --continue"
+        );
 
         let mut dry = run.clone();
         dry.results = vec![RefreshFileResult {
@@ -2700,7 +3100,7 @@ mod tests {
         dry.journal_used_resume = true;
         let dry_text = render_summary(&dry);
         assert!(dry_text.contains("Dry run (nothing written): 1 would refresh"));
-        assert!(dry_text.contains("Resumed from the journal"));
+        assert!(dry_text.contains("Continued the earlier interrupted pass"));
     }
 
     #[test]

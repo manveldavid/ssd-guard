@@ -53,6 +53,19 @@
 //! platform hash-read primitive lives behind
 //! [`crate::traits::FileExtMeta::direct_read`] — this module stays free of
 //! `#[cfg(target_os)]`.
+//!
+//! Pass coverage (owner feature "Продолжить", 2026-12-06): every hashed file
+//! is stamped `done` in `.ssd-guard/passes.jsonl` IMMEDIATELY after it is
+//! read ([`crate::passes`]), with the pass date fixed once at pass start —
+//! an interruption loses at most the current file. The next run detects an
+//! unfinished pass (stamps of date X exist, a catalog file has no record of
+//! X) and — with an explicit choice or the wizard's offer — continues it:
+//! stamped files are skipped, everything else (including files added since)
+//! is read with the SAME date X. Locked and IO-error files get a resolution
+//! record so they never block completion; a corrupted file IS stamped (it
+//! was read — owner clarification в). The manifest `last_verified` stamp
+//! means "a completed pass": it carries the pass date and is written only
+//! when every catalog file has a record.
 
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
@@ -66,6 +79,9 @@ use serde::Serialize;
 use crate::contract::ExitCode;
 use crate::error::SgError;
 use crate::manifest::{self, Algorithm, ManifestEntry, ManifestHeader, ManifestStatus};
+use crate::passes::{
+    self, PassChoice, PassFacts, PassPhase, PassStart, PassStore, PASS_EXISTS_MSG, RESULT_DONE,
+};
 use crate::scanner::{self, FileTask, ScanStats};
 use crate::traits::{
     AlignedBuf, DeviceProbe, DirectFile, DiskIdentity, FileExtMeta, SkipReason, VolumePath,
@@ -211,6 +227,11 @@ pub struct VerifyResult {
 }
 
 /// Everything the `verify` command needs to answer per the machine contract.
+///
+/// `pass` carries the pass-store coverage facts (owner feature of
+/// 2026-12-06): `None` when the run did not participate in a pass (point
+/// run, foreign manifest). It is an internal field — the machine contract's
+/// `build_result_json` is not extended by it.
 #[derive(Debug, Clone, PartialEq)]
 pub struct VerifyRun {
     /// The scanned root as given to [`run_verify`].
@@ -225,6 +246,8 @@ pub struct VerifyRun {
     pub foreign: bool,
     /// Files, stats and warnings.
     pub result: VerifyResult,
+    /// Pass-store coverage of this run (`None` = no pass participation).
+    pub pass: Option<PassFacts>,
 }
 
 /// Phase of the verify pass a progress event belongs to (owner finding of
@@ -288,13 +311,23 @@ pub struct VerifyOptions<'a> {
     /// is classified (D4 attribute rules) and hashed alone, `root` must be
     /// its parent directory (the manifest scope — rel path = the file name).
     /// A point run never deletes manifest entries: its scan scope is
-    /// narrower than the manifest's.
+    /// narrower than the manifest's. A point run also never touches the pass
+    /// store: its scope is one file, there is nothing to continue.
     pub point_file: Option<&'a Path>,
+    /// Pass-store participation (owner feature "Продолжить", 2026-12-06).
+    /// `None` (the default) is the strict CLI form: an unfinished pass of
+    /// this phase REFUSES the run with [`PASS_EXISTS_MSG`] (UX.md §1:
+    /// subcommands never ask — the caller must pass `--continue`/`--fresh`);
+    /// no unfinished pass → a fresh pass starts. [`PassChoice::Auto`]
+    /// continues an unfinished pass silently (instrumental sub-phases);
+    /// [`PassChoice::Fresh`] forces a new pass; [`PassChoice::Continue`]
+    /// resumes exactly that date (the wizard's «Продолжить»).
+    pub pass: Option<PassChoice>,
 }
 
 impl<'a> VerifyOptions<'a> {
     /// Defaults: [`DEFAULT_WORKERS`] workers, no progress sink, full-tree
-    /// scan of `root`.
+    /// scan of `root`, strict pass-store participation.
     pub fn new(file_ext: &'a dyn FileExtMeta, probe: &'a dyn DeviceProbe) -> Self {
         Self {
             file_ext,
@@ -302,6 +335,7 @@ impl<'a> VerifyOptions<'a> {
             workers: DEFAULT_WORKERS,
             on_progress: None,
             point_file: None,
+            pass: None,
         }
     }
 }
@@ -325,6 +359,7 @@ pub fn run_verify(
         workers,
         on_progress,
         point_file,
+        pass,
     } = options;
     let start = Instant::now();
 
@@ -358,6 +393,42 @@ pub fn run_verify(
 
     let sector = file_ext.volume_sector_size(root)? as usize;
 
+    // Pass-store resolution (owner feature "Продолжить", 2026-12-06), done
+    // BEFORE the tree walk so a refusal costs nothing: the catalog is the
+    // manifest entry list, and an unfinished pass is one whose latest pass
+    // date leaves at least one catalog file without any record. A strict
+    // call (`pass = None`) refuses when one is found (UX.md §1: subcommands
+    // never ask — the CLI must have been given --continue/--fresh); Auto
+    // continues it silently (instrumental sub-phases); Fresh starts a new
+    // pass with a new date; Continue(date) resumes exactly that pass. Point
+    // runs and foreign manifests never touch the store: a point run's scope
+    // is one file, and a foreign manifest is never this volume's catalog.
+    let pass_mode: Option<(String, PassStart)> = if point_file.is_some() || foreign {
+        None
+    } else {
+        let catalog: Vec<String> = match &status {
+            ManifestStatus::Fresh => Vec::new(),
+            ManifestStatus::Valid { entries, .. } => {
+                entries.iter().map(|e| e.path.clone()).collect()
+            }
+            ManifestStatus::Foreign { .. } => unreachable!("foreign excluded above"),
+        };
+        match pass {
+            None => match passes::detect_unfinished(root, PassPhase::Verify, &catalog)? {
+                Some(_) => return Err(SgError::InvalidArgs(PASS_EXISTS_MSG.to_owned())),
+                None => Some((passes::now_stamp(), PassStart::Fresh)),
+            },
+            Some(PassChoice::Auto) => {
+                match passes::detect_unfinished(root, PassPhase::Verify, &catalog)? {
+                    Some(found) => Some((found.pass, PassStart::Continue)),
+                    None => Some((passes::now_stamp(), PassStart::Fresh)),
+                }
+            }
+            Some(PassChoice::Fresh) => Some((passes::now_stamp(), PassStart::Fresh)),
+            Some(PassChoice::Continue(date)) => Some((date, PassStart::Continue)),
+        }
+    };
+
     // Point run (UX.md: `<path>` may be one file): no tree scan — build the
     // single task directly. The D4 attribute classification still applies
     // (a file that turned sparse/encrypted/reparse must not be opened); the
@@ -378,7 +449,7 @@ pub fn run_verify(
             Some(rel.to_string_lossy().replace('\\', "/"))
         }
     };
-    let (tasks, skips, scan_stats) = if let Some(file) = point_file {
+    let (tasks, skips, _scan_stats) = if let Some(file) = point_file {
         let rel = point_rel
             .clone()
             .expect("point_rel is Some whenever point_file is");
@@ -453,30 +524,91 @@ pub fn run_verify(
         (tasks.into_inner(), skips.into_inner(), scan_stats)
     };
 
+    // The store opens AFTER the walk succeeded: a fresh start must not
+    // destroy the previous pass's records when the scan itself fails.
+    let pass_store: Option<PassStore> = match &pass_mode {
+        Some((date, start)) => Some(PassStore::open(root, PassPhase::Verify, date, *start)?),
+        None => None,
+    };
+    // Scanner skips of catalog files get a resolution record: they were
+    // seen but not read, and a resolution (unlike a stamp) never blocks
+    // completion — a file that turned sparse mid-archive is in the skipped
+    // tally, not in the way of the pass (owner clarification в). Files
+    // outside the catalog are scanner-only skips — every pass sees them the
+    // same way, there is nothing to continue for them. A CONTINUATION never
+    // clobbers: a file the interrupted sub-run already recorded keeps its
+    // record (a `done` stamp means the file WAS read by this pass — a
+    // scanner skip of a later sub-run must not lower the processed figure;
+    // an old resolution is the reason the file was left for the retry).
+    if let Some(store) = &pass_store {
+        let already_recorded: std::collections::HashSet<String> = match &pass_mode {
+            Some((date, PassStart::Continue)) => passes::pass_state(root, PassPhase::Verify, date)?
+                .results
+                .into_keys()
+                .collect(),
+            _ => std::collections::HashSet::new(),
+        };
+        for skip in &skips {
+            if old_entries.contains_key(skip.rel_path.as_str())
+                && !already_recorded.contains(&skip.rel_path)
+            {
+                store.record(&skip.rel_path, &format!("skipped:{}", skip.reason.code()))?;
+            }
+        }
+    }
+    // Continuation filter: stamped files of this pass date are skipped (the
+    // date X of the interrupted pass is reused); everything else — including
+    // files added since the pass started — is read now. Resolutions are
+    // retried (a locked file may have been released since).
+    let done_stamps: std::collections::HashSet<String> = match &pass_mode {
+        Some((date, PassStart::Continue)) => passes::stamped_paths(root, PassPhase::Verify, date)?,
+        _ => std::collections::HashSet::new(),
+    };
+    let pending: Vec<&FileTask> = tasks
+        .iter()
+        .filter(|task| !done_stamps.contains(&task.rel_path))
+        .collect();
+
     // Hashing pool: `--parallel` workers (default 4, validated 1..8 by the
     // CLI, clamped defensively here); deterministic result order comes from
-    // the post-collection sort, never from worker completion order.
+    // the post-collection sort, never from worker completion order. The
+    // progress totals count PENDING files only (a continuation reports the
+    // work that is actually left).
     let workers = workers.clamp(1, MAX_WORKERS);
-    let progress = ProgressState::new(start, tasks.len() as u64, scan_stats.bytes);
-    let results: Vec<(VerifyFileResult, Option<ManifestEntry>, u64)> = if tasks.is_empty() {
-        Vec::new()
+    let pending_bytes: u64 = pending.iter().map(|task| task.size).sum();
+    let progress = ProgressState::new(start, pending.len() as u64, pending_bytes);
+    // The store's record failure is fatal to the pass (the same discipline
+    // the old resume journal had): losing stamps silently would silently
+    // lose the continuation progress.
+    let results: Result<Vec<(VerifyFileResult, Option<ManifestEntry>, u64)>, SgError> = if pending
+        .is_empty()
+    {
+        Ok(Vec::new())
     } else {
         let pool = rayon::ThreadPoolBuilder::new()
             .num_threads(workers)
             .build()
             .map_err(|err| SgError::Other(format!("hashing pool: {err}")))?;
         pool.install(|| {
-            tasks
+            pending
                 .par_iter()
                 .map(|task| {
                     let entry = old_entries.get(task.rel_path.as_str()).copied();
                     let outcome = process_task(file_ext, task, sector, algorithm, entry);
+                    // The stamp lands IMMEDIATELY after the file is
+                    // processed (owner requirement 3): an interruption
+                    // loses at most the current file, never the whole
+                    // progress.
+                    if let Some(store) = &pass_store {
+                        store.record(&task.rel_path, &verify_record_code(&outcome.0.category))?;
+                    }
                     progress.tick(on_progress, outcome.2);
-                    outcome
+                    Ok(outcome)
                 })
                 .collect()
         })
     };
+    let results = results?;
 
     let mut files: Vec<VerifyFileResult> = Vec::with_capacity(results.len() + skips.len());
     let mut updated: Vec<ManifestEntry> = Vec::new();
@@ -488,10 +620,10 @@ pub fn run_verify(
         }
         bytes_read += bytes;
     }
-    for skip in skips {
+    for skip in &skips {
         files.push(VerifyFileResult {
-            rel_path: skip.rel_path,
-            category: VerifyCategory::Skipped(skip.reason),
+            rel_path: skip.rel_path.clone(),
+            category: VerifyCategory::Skipped(skip.reason.clone()),
             size: 0,
             hash: None,
         });
@@ -501,11 +633,18 @@ pub fn run_verify(
     // Deleted files (owner decision of 2026-12-03): manifest entries whose
     // paths were not seen this pass point to files that no longer exist —
     // they are removed so the manifest stays a snapshot of the current
-    // state. Locked/skipped files exist on disk (they are in `files`), so
-    // their entries survive. A point run never deletes: its only in-scope
-    // path is the point file itself, and that file was seen. A fresh
-    // manifest has no old entries; a foreign manifest is never rewritten.
-    let seen: HashSet<&str> = files.iter().map(|f| f.rel_path.as_str()).collect();
+    // state. "Seen" is the SCANNER's view (tasks + skips), not the hashed
+    // results: a continuation's stamp-skipped files exist on disk (they
+    // were read by the earlier sub-run of the same pass) and must keep
+    // their entries — only files that vanished from the tree are pruned.
+    // Locked/skipped files exist on disk (they are in `files`), so their
+    // entries survive. A point run never deletes: its only in-scope path is
+    // the point file itself, and that file was seen. A fresh manifest has
+    // no old entries; a foreign manifest is never rewritten.
+    let mut seen: HashSet<&str> = tasks.iter().map(|t| t.rel_path.as_str()).collect();
+    for skip in &skips {
+        seen.insert(skip.rel_path.as_str());
+    }
     let deleted: Vec<String> = if fresh || foreign {
         Vec::new()
     } else {
@@ -538,26 +677,77 @@ pub fn run_verify(
     stats.duration = start.elapsed();
     stats.throughput_bps = bytes_per_second(stats.bytes_read, stats.duration);
 
+    // Pass coverage facts (owner requirement 5): computed against the
+    // manifest state this pass leaves behind (updates merged, deleted
+    // entries gone) — the verdict and the wizard report "проход от <дата>,
+    // N из M файлов" from them.
+    let pass_facts_value: Option<PassFacts> = match (&pass_store, &status) {
+        (Some(store), ManifestStatus::Fresh) => {
+            let catalog: Vec<String> = updated.iter().map(|e| e.path.clone()).collect();
+            Some(passes::pass_facts(
+                &passes::pass_state(root, PassPhase::Verify, store.pass_date())?,
+                &catalog,
+            ))
+        }
+        (Some(store), ManifestStatus::Valid { entries, .. }) => {
+            let removed: HashSet<&str> = deleted.iter().map(String::as_str).collect();
+            let mut seen: HashSet<&str> = HashSet::new();
+            let mut catalog: Vec<String> = Vec::new();
+            for entry in entries {
+                if !removed.contains(entry.path.as_str()) && seen.insert(entry.path.as_str()) {
+                    catalog.push(entry.path.clone());
+                }
+            }
+            for entry in &updated {
+                if seen.insert(entry.path.as_str()) {
+                    catalog.push(entry.path.clone());
+                }
+            }
+            Some(passes::pass_facts(
+                &passes::pass_state(root, PassPhase::Verify, store.pass_date())?,
+                &catalog,
+            ))
+        }
+        _ => None,
+    };
+
     // Manifest finalization — only after a successful pass, and never for a
     // foreign manifest (used for comparison only).
     if !foreign {
-        let now = jiff::Timestamp::now();
+        // The header stamp means "a completed verify pass". A store-backed
+        // pass stamps the PASS date (fixed once at start, owner requirement
+        // 2) and only when every catalog file carries a record — an
+        // incomplete pass stays unstamped so the next run can detect and
+        // continue it. A point run (no store) keeps the legacy wall-clock
+        // stamp: it does not participate in pass coverage.
+        let stamp: Option<String> = match &pass_facts_value {
+            Some(facts) if facts.complete => Some(facts.date.clone()),
+            Some(_) => None,
+            None => Some(jiff::Timestamp::now().to_string()),
+        };
         match status {
             ManifestStatus::Fresh => {
                 // The baseline always lands on disk (even 0 entries — the
                 // manual e2e relies on "verify creates the manifest"). All
                 // hashed files were New this pass.
                 let mut header = ManifestHeader::new(identity.clone(), algorithm);
-                header.last_verified = Some(now.to_string());
+                if let Some(stamp) = stamp {
+                    header.last_verified = Some(stamp);
+                }
                 updated.sort_unstable_by(|a, b| a.path.cmp(&b.path));
                 manifest::write_manifest_file(manifest_path, &header, &updated)?;
             }
             ManifestStatus::Valid { header, entries } => {
                 if updated.is_empty() && deleted.is_empty() {
-                    manifest::mark_verified(manifest_path, now)?;
+                    if let Some(stamp) = stamp {
+                        let parsed: jiff::Timestamp = stamp.parse().expect("pass date is RFC3339");
+                        manifest::mark_verified(manifest_path, parsed)?;
+                    }
                 } else {
                     let mut header = header;
-                    header.last_verified = Some(now.to_string());
+                    if let Some(stamp) = stamp {
+                        header.last_verified = Some(stamp);
+                    }
                     let mut merged = merge_entries(entries, updated);
                     if !deleted.is_empty() {
                         let removed: HashSet<&str> = deleted.iter().map(String::as_str).collect();
@@ -580,7 +770,24 @@ pub fn run_verify(
             stats,
             warnings,
         },
+        pass: pass_facts_value,
     })
+}
+
+/// Pass-store record code of a verify outcome (owner feature of 2026-12-06):
+/// every hashed category stamps `done` — the file WAS read, including
+/// Corrupted (owner clarification в); Locked and IO-error files get a
+/// resolution so they never block pass completion (a continuation retries
+/// them cheaply — the lock may have been released since).
+fn verify_record_code(category: &VerifyCategory) -> String {
+    match category {
+        VerifyCategory::Matched
+        | VerifyCategory::New
+        | VerifyCategory::Changed
+        | VerifyCategory::Corrupted => RESULT_DONE.to_owned(),
+        VerifyCategory::Locked => "locked".to_owned(),
+        VerifyCategory::Skipped(reason) => format!("skipped:{}", reason.code()),
+    }
 }
 
 /// Process one scanned file: stream-hash it through direct IO and classify
@@ -940,7 +1147,7 @@ mod tests {
     use crate::manifest::{read_manifest, MANIFEST_DIR_NAME, MANIFEST_FILE_NAME};
     use crate::traits::RawFileHandle;
     use std::fs;
-    use std::sync::Mutex;
+    use std::sync::{Arc, Mutex};
     use tempfile::TempDir;
 
     // ---- mocks ------------------------------------------------------------
@@ -959,6 +1166,23 @@ mod tests {
         /// Live handles → paths (content served via std::fs on read).
         handles: Mutex<HashMap<u64, PathBuf>>,
         next_handle: AtomicU64,
+        /// Total `open_direct` calls (the continuation probe: stamped files
+        /// must never be opened again).
+        opens: AtomicU64,
+        /// The kill gate of the crash emulation (see [`KillGate`]); `None`
+        /// in every test that does not emulate a kill.
+        gate: Option<KillGate>,
+    }
+
+    /// The crash emulation: the first two `open_direct` calls proceed; any
+    /// further open SPINS until the progress callback has reported two
+    /// completed records, then panics — the pass dies with exactly two
+    /// flushed stamps, like a kill after the second file (rayon runs the
+    /// caller thread too, so a plain callback panic is not enough: the
+    /// third file could still complete while the panic unwinds).
+    struct KillGate {
+        opens: AtomicU64,
+        records: Arc<AtomicU64>,
     }
 
     impl MockExt {
@@ -969,7 +1193,25 @@ mod tests {
                 io_error_names: Vec::new(),
                 handles: Mutex::new(HashMap::new()),
                 next_handle: AtomicU64::new(1),
+                opens: AtomicU64::new(0),
+                gate: None,
             }
+        }
+
+        /// Arms the kill gate on the shared counter the progress callback
+        /// bumps after every recorded file.
+        fn with_kill_gate(self, records: Arc<AtomicU64>) -> Self {
+            Self {
+                gate: Some(KillGate {
+                    opens: AtomicU64::new(0),
+                    records,
+                }),
+                ..self
+            }
+        }
+
+        fn opens(&self) -> u64 {
+            self.opens.load(Ordering::Relaxed)
         }
 
         fn with_attrs(mut self, name: &str, attrs: u32, tag: Option<u32>) -> Self {
@@ -1054,6 +1296,18 @@ mod tests {
             if self.io_error_names.contains(&name) {
                 return Err(SgError::Other("mock io failure".to_owned()));
             }
+            if let Some(gate) = &self.gate {
+                if gate.opens.fetch_add(1, Ordering::SeqCst) + 1 > 2 {
+                    // Wait for the two in-flight files to be recorded (the
+                    // stamps flushed), then kill the pass.
+                    let deadline = Instant::now() + Duration::from_secs(5);
+                    while gate.records.load(Ordering::SeqCst) < 2 && Instant::now() < deadline {
+                        std::thread::yield_now();
+                    }
+                    panic!("simulated kill after two flushed records (gate)");
+                }
+            }
+            self.opens.fetch_add(1, Ordering::Relaxed);
             let id = self.next_handle.fetch_add(1, Ordering::Relaxed);
             self.handles
                 .lock()
@@ -2115,6 +2369,7 @@ mod tests {
                 },
                 warnings: vec![],
             },
+            pass: None,
         };
         let result = build_result_json(&run);
         let golden = r#"{"corrupted":["bad.txt"],"foreign":false,"fresh":true,"identity":{"label":"TESTVOL","serial":"A1B2C3D4","size_bytes":1000000},"locked":["lock.bin"],"root":"E:\\","skipped":[{"path":"sparse.dat","reason":"sparse"}],"stats":{"bytes_read":18,"changed":1,"corrupted":1,"deleted":2,"duration_s":2.0,"locked":1,"matched":1,"new":1,"skipped":1,"throughput_mbps":9.0,"total":6}}"#;
@@ -2133,6 +2388,7 @@ mod tests {
                 stats: VerifyStats::default(),
                 warnings: vec![FOREIGN_MANIFEST_WARNING.to_owned()],
             },
+            pass: None,
         };
         assert_eq!(
             serde_json::to_string(&build_result_json(&run)).unwrap(),
@@ -2165,6 +2421,7 @@ mod tests {
                 },
                 warnings: vec![],
             },
+            pass: None,
         };
         let text = render_summary(&run);
         assert!(text.contains("Verify E:\\"), "was: {text}");
@@ -2207,5 +2464,293 @@ mod tests {
         assert_eq!(format_seconds(Duration::from_millis(250)), "0.25s");
         assert_eq!(format_seconds(Duration::from_secs(42)), "42.0s");
         assert_eq!(format_seconds(Duration::from_secs(150)), "2m 30s");
+    }
+
+    // ---- pass continuation (owner feature "Продолжить", 2026-12-06) -------
+
+    /// A three-file tree with a completed baseline (every file stamped by
+    /// the baseline pass).
+    fn pass_tree() -> (TempDir, PathBuf) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path();
+        touch(root, "a.bin", b"aaa");
+        touch(root, "b.bin", b"bbb");
+        touch(root, "c.bin", b"ccc");
+        let ext = MockExt::new();
+        let manifest = manifest_path(root);
+        let baseline = run_verify_mock(root, &manifest, &ext);
+        assert_eq!(baseline.result.stats.total, 3, "the baseline read all 3");
+        (dir, manifest)
+    }
+
+    /// Seeds an interrupted verify pass `date` with `done` stamps for
+    /// `stamped` paths (a fresh compacting start — the same thing a real
+    /// interrupted pass's store holds).
+    fn seed_verify_pass(root: &Path, date: &str, stamped: &[&str]) {
+        let store =
+            PassStore::open(root, PassPhase::Verify, date, PassStart::Fresh).expect("seed store");
+        for rel in stamped {
+            store.record(rel, RESULT_DONE).expect("record stamp");
+        }
+    }
+
+    /// Runs the verify pass with `workers = 1` and the given pass choice.
+    fn run_verify_choice(
+        root: &Path,
+        manifest: &Path,
+        ext: &MockExt,
+        pass: Option<PassChoice>,
+        on_progress: Option<&(dyn Fn(VerifyProgress) + Sync)>,
+    ) -> Result<VerifyRun, SgError> {
+        let probe = MockProbe(identity(SERIAL));
+        let mut options = VerifyOptions::new(ext, &probe);
+        options.workers = 1;
+        options.pass = pass;
+        options.on_progress = on_progress;
+        run_verify(root, manifest, options)
+    }
+
+    /// A seed date strictly in the future: it must win the "latest pass"
+    /// comparison against the baseline run's real wall-clock stamp.
+    const PASS_X: &str = "2027-01-01T00:00:00Z";
+
+    /// A continuation of pass X hashes ONLY the files without a stamp of X:
+    /// one file opened (the mock counts opens), the pass date stays X, and
+    /// the manifest stamp means "a completed pass" and carries X.
+    #[test]
+    fn verify_continue_hashes_only_the_unstamped_files_under_date_x() {
+        let (dir, manifest) = pass_tree();
+        let root = dir.path();
+        seed_verify_pass(root, PASS_X, &["a.bin", "b.bin"]);
+
+        let catalog: Vec<String> = manifest_entries(&manifest)
+            .iter()
+            .map(|e| e.path.clone())
+            .collect();
+        let found = passes::detect_unfinished(root, PassPhase::Verify, &catalog)
+            .expect("detect")
+            .expect("pass X is unfinished");
+        assert_eq!(found.pass, PASS_X);
+        assert_eq!(found.stamped, 2, "2 of 3 files were read before");
+        assert_eq!(found.total, 3);
+
+        let cont_ext = MockExt::new();
+        let run = run_verify_choice(
+            root,
+            &manifest,
+            &cont_ext,
+            Some(PassChoice::Continue(PASS_X.to_owned())),
+            None,
+        )
+        .expect("continuation must succeed");
+
+        // Only c.bin was hashed: one matched result, 3 bytes read, ONE open.
+        // (The `.ssd-guard` store directory is the usual extra scanner skip.)
+        assert_eq!(run.result.stats.total, 2);
+        assert_eq!(run.result.stats.skipped, 1);
+        assert_eq!(run.result.stats.matched, 1);
+        assert_eq!(run.result.stats.bytes_read, 3);
+        assert_eq!(cont_ext.opens(), 1, "stamped files are never opened again");
+
+        // The stamps of the continuation carry the SAME date X (owner
+        // requirement 2: one date per pass).
+        let state = passes::pass_state(root, PassPhase::Verify, PASS_X).expect("read pass X");
+        for rel in ["a.bin", "b.bin", "c.bin"] {
+            assert_eq!(
+                state.results.get(rel).map(String::as_str),
+                Some(RESULT_DONE),
+                "{rel} is stamped done of pass X"
+            );
+        }
+        // Coverage facts: complete 3 of 3 under date X.
+        let facts = run.pass.expect("the run reports its pass coverage");
+        assert_eq!(facts.date, PASS_X);
+        assert_eq!(facts.stamped, 3);
+        assert_eq!(facts.total, 3);
+        assert!(facts.complete);
+
+        // The manifest stamp means "a completed pass" and carries the pass
+        // date, not the wall-clock time of the end.
+        let (header, _) = read_manifest(&manifest).expect("manifest");
+        assert_eq!(header.last_verified.as_deref(), Some(PASS_X));
+
+        // A completed pass is not detected again.
+        assert!(
+            passes::detect_unfinished(root, PassPhase::Verify, &catalog)
+                .expect("detect")
+                .is_none(),
+            "the continued pass is complete"
+        );
+    }
+
+    /// Kill emulation (owner requirement 3): a record is flushed into the
+    /// store file IMMEDIATELY after its file is processed, so a pass killed
+    /// after the second file of three leaves exactly two readable stamps —
+    /// and the "new launch" (a fresh call) detects 2 of 3 and continues
+    /// under the SAME date.
+    #[test]
+    fn killed_pass_leaves_flushed_stamps_the_next_call_continues() {
+        let (dir, manifest) = pass_tree();
+        let root = dir.path();
+
+        // The kill: the first two files process normally; the third open is
+        // held by the gate until both are recorded, then panics — exactly
+        // the state of a kill after the second record (see [`KillGate`]).
+        let records_done = Arc::new(AtomicU64::new(0));
+        let tick_counter = Arc::clone(&records_done);
+        let kill_cb = move |_: VerifyProgress| {
+            tick_counter.fetch_add(1, Ordering::SeqCst);
+        };
+        let kill_ext = MockExt::new().with_kill_gate(Arc::clone(&records_done));
+        let killed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            run_verify_choice(root, &manifest, &kill_ext, None, Some(&kill_cb))
+        }));
+        assert!(killed.is_err(), "the simulated kill aborted the run");
+
+        // The store file on disk holds exactly the two flushed stamps (the
+        // fresh start compacted the baseline pass's records away).
+        let records = passes::read_records(&passes::passes_path(root)).expect("store readable");
+        assert_eq!(
+            records.len(),
+            2,
+            "exactly the flushed stamps survive the kill"
+        );
+        assert!(
+            records.iter().all(|r| r.result == RESULT_DONE),
+            "both surviving records are stamps"
+        );
+
+        // The new launch sees 2 of 3 and continues the same pass.
+        let catalog: Vec<String> = manifest_entries(&manifest)
+            .iter()
+            .map(|e| e.path.clone())
+            .collect();
+        let found = passes::detect_unfinished(root, PassPhase::Verify, &catalog)
+            .expect("detect")
+            .expect("the killed pass is unfinished");
+        assert_eq!(found.stamped, 2);
+        assert_eq!(found.total, 3);
+
+        let cont_ext = MockExt::new();
+        let run = run_verify_choice(root, &manifest, &cont_ext, Some(PassChoice::Auto), None)
+            .expect("the continuation completes");
+        assert_eq!(run.result.stats.total, 2, "the third file + the store skip");
+        assert_eq!(run.result.stats.matched, 1);
+        assert_eq!(cont_ext.opens(), 1, "only the third file was opened");
+        assert_eq!(run.pass.expect("facts").date, found.pass, "same date X");
+        let (header, _) = read_manifest(&manifest).expect("manifest");
+        assert_eq!(header.last_verified.as_deref(), Some(found.pass.as_str()));
+    }
+
+    /// Files added after the pass started have no records — a continuation
+    /// picks them up; deleted files drop out with their manifest entries
+    /// (the verify prune) and the detection recounts against the catalog.
+    #[test]
+    fn added_files_are_picked_up_and_deleted_files_drop_out() {
+        let (dir, manifest) = pass_tree();
+        let root = dir.path();
+        seed_verify_pass(root, PASS_X, &["a.bin", "b.bin"]);
+
+        // Since pass X: d.bin was added (no record of X), b.bin was deleted
+        // (its stamp of X stays in the append-only store — an orphan).
+        touch(root, "d.bin", b"ddd");
+        fs::remove_file(root.join("b.bin")).expect("delete b.bin");
+
+        // Detection runs against the CURRENT catalog (a, b, c — the
+        // manifest still holds b until the next verify prunes it): b has a
+        // record, c has none → unfinished, 2 stamped of 3.
+        let catalog: Vec<String> = manifest_entries(&manifest)
+            .iter()
+            .map(|e| e.path.clone())
+            .collect();
+        assert_eq!(catalog.len(), 3);
+        let found = passes::detect_unfinished(root, PassPhase::Verify, &catalog)
+            .expect("detect")
+            .expect("unfinished: c.bin has no record of X");
+        assert_eq!(found.pass, PASS_X);
+        assert_eq!(found.stamped, 2);
+        assert_eq!(found.total, 3);
+
+        let cont_ext = MockExt::new();
+        let run = run_verify_choice(
+            root,
+            &manifest,
+            &cont_ext,
+            Some(PassChoice::Continue(PASS_X.to_owned())),
+            None,
+        )
+        .expect("continuation must succeed");
+
+        // Pending = c.bin (no stamp) + d.bin (added, no record); a.bin was
+        // stamped → skipped (never opened); b.bin is gone → its manifest
+        // entry is pruned (deleted: 1). The `.ssd-guard` store directory is
+        // the usual extra scanner skip.
+        let s = &run.result.stats;
+        assert_eq!(s.matched, 1, "c.bin matched");
+        assert_eq!(s.new, 1, "d.bin joined the catalog");
+        assert_eq!(s.deleted, 1, "b.bin dropped out of the manifest");
+        assert_eq!(cont_ext.opens(), 2, "only c.bin and d.bin were opened");
+
+        // The pass is complete against the post-run catalog (a, c, d) and
+        // the manifest stamp carries X.
+        let facts = run.pass.expect("facts");
+        assert_eq!(facts.date, PASS_X);
+        assert_eq!((facts.stamped, facts.total), (3, 3));
+        assert!(facts.complete);
+        let (header, entries) = read_manifest(&manifest).expect("manifest");
+        assert_eq!(header.last_verified.as_deref(), Some(PASS_X));
+        assert_eq!(entries.len(), 3, "a, c, d — b was pruned");
+        assert!(!entries.iter().any(|e| e.path == "b.bin"));
+
+        // Re-detection: the completed pass is not offered again.
+        let catalog2: Vec<String> = entries.iter().map(|e| e.path.clone()).collect();
+        assert!(
+            passes::detect_unfinished(root, PassPhase::Verify, &catalog2)
+                .expect("detect")
+                .is_none()
+        );
+    }
+
+    /// A stamped file that turned scanner-skipped (e.g. sparse) between the
+    /// sub-runs keeps its `done` stamp: the continuation never clobbers the
+    /// records of the interrupted pass.
+    #[test]
+    fn continuation_keeps_the_stamp_of_a_now_scanner_skipped_file() {
+        let (dir, manifest) = pass_tree();
+        let root = dir.path();
+        seed_verify_pass(root, PASS_X, &["a.bin"]);
+
+        // a.bin turned sparse since the interrupted sub-run: the scanner
+        // now skips it (D4) — but it WAS read by pass X.
+        let cont_ext = MockExt::new().with_attrs("a.bin", 0x0000_0200, None);
+        let run = run_verify_choice(
+            root,
+            &manifest,
+            &cont_ext,
+            Some(PassChoice::Continue(PASS_X.to_owned())),
+            None,
+        )
+        .expect("continuation must succeed");
+
+        // a.bin keeps its stamp; b.bin and c.bin were read now.
+        let state = passes::pass_state(root, PassPhase::Verify, PASS_X).expect("read pass X");
+        assert_eq!(
+            state.results.get("a.bin").map(String::as_str),
+            Some(RESULT_DONE),
+            "the stamp survives the scanner skip"
+        );
+        assert_eq!(
+            state.results.get("b.bin").map(String::as_str),
+            Some(RESULT_DONE)
+        );
+        assert_eq!(
+            state.results.get("c.bin").map(String::as_str),
+            Some(RESULT_DONE)
+        );
+        // Coverage: 3 of 3 stamped, complete.
+        let facts = run.pass.expect("facts");
+        assert_eq!((facts.stamped, facts.total), (3, 3));
+        assert!(facts.complete);
+        assert_eq!(cont_ext.opens(), 2, "the skipped file was never opened");
     }
 }

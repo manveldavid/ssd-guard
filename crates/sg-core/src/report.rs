@@ -979,6 +979,7 @@ SCSI status 2 — descriptor sense: key 11";
                 stats: crate::verify::VerifyStats::default(),
                 warnings: Vec::new(),
             },
+            pass: None,
         };
         let value = build_report_verify(&run, Some("ssd-guard-hashes-E-20261201-1942.txt"));
         assert!(value.get("corrupted").is_none(), "no lists: {value}");

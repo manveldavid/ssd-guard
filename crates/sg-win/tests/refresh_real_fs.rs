@@ -26,11 +26,11 @@ use std::os::windows::fs::MetadataExt;
 use std::path::Path;
 use std::time::UNIX_EPOCH;
 
-use sg_core::journal::{read_entries, Journal, ResumePolicy};
 use sg_core::manifest::{
     hasher, read_manifest, write_manifest_file, Algorithm, ManifestEntry, ManifestHeader,
     GENERATOR_ID, SCHEMA_VERSION,
 };
+use sg_core::passes::{self, PassChoice, PassPhase, RESULT_DONE};
 use sg_core::refresh::{
     refresh_targets, RefreshDeps, RefreshOptions, RefreshOrder, RefreshOutcome, RefreshRun,
     WearStats,
@@ -733,7 +733,7 @@ fn inv7_dry_run_writes_nothing_and_counts_no_wear() {
     );
 }
 
-// ---- invariant 8: wear-guard stops cleanly, keeps the journal ----------------
+// ---- invariant 8: wear-guard stops cleanly, keeps the stamps -----------------
 
 #[test]
 #[ignore = "real_fs"]
@@ -793,16 +793,31 @@ fn inv8_wear_guard_stops_cleanly_and_keeps_the_journal() {
         names.contains(&written_rel),
         "the winner is one of the targets: {written_rel}"
     );
-    // The journal was kept for a resume run; exactly the written file in it.
-    let journal_path = Journal::journal_path(root);
-    assert!(journal_path.is_file(), "a stopped pass keeps the journal");
-    let journaled = read_entries(&journal_path).expect("journal readable");
+    // The stopped pass keeps its stamps in the store (the continuation
+    // progress): exactly the written file carries a `done` stamp, the other
+    // two targets are unrecorded (the run never reached them).
+    let store_path = passes::passes_path(root);
+    assert!(store_path.is_file(), "a stopped pass keeps the store");
+    let state = passes::latest_pass(root, PassPhase::Refresh)
+        .expect("store readable")
+        .expect("the stopped pass is recorded");
+    let stamped: Vec<&str> = state
+        .results
+        .iter()
+        .filter(|(_, result)| result.as_str() == RESULT_DONE)
+        .map(|(path, _)| path.as_str())
+        .collect();
     assert_eq!(
-        journaled
-            .iter()
-            .map(|e| e.path.as_str())
-            .collect::<Vec<_>>(),
-        [written_rel]
+        stamped,
+        [written_rel],
+        "exactly the written file is stamped"
+    );
+    assert_eq!(
+        run.pass
+            .as_ref()
+            .map(|facts| (facts.stamped, facts.total, facts.complete)),
+        Some((1, 3, false)),
+        "the coverage facts report 1 of 3, unfinished"
     );
     // Every file is still byte-identical (D1: only own bytes rewritten).
     for (rel, content) in &originals {
@@ -810,7 +825,7 @@ fn inv8_wear_guard_stops_cleanly_and_keeps_the_journal() {
     }
 }
 
-// ---- invariant 9: resume by journal after an interruption ---------------------
+// ---- invariant 9: resume by the pass store after an interruption -------------
 
 #[test]
 #[ignore = "real_fs"]
@@ -832,7 +847,7 @@ fn inv9_resume_processes_each_file_exactly_once_and_stamps_the_manifest() {
     let manifest_path = seed_manifest(root, &entries);
 
     // "Interruption": the first run gets a budget that fits exactly r0+r1,
-    // so it stops cleanly with the journal still on disk.
+    // so it stops cleanly with its stamps still in the store.
     let first = driver_run_stamping(
         root,
         files.clone(),
@@ -860,7 +875,8 @@ fn inv9_resume_processes_each_file_exactly_once_and_stamps_the_manifest() {
     );
 
     // The resume run: each remaining file processed exactly once — r0/r1 are
-    // skipped by the journal and absent from the results.
+    // skipped by the store (stamped by the interrupted pass X) and absent
+    // from the results. `--continue` semantics = `PassChoice::Auto`.
     let second = driver_run_stamping(
         root,
         files,
@@ -870,7 +886,7 @@ fn inv9_resume_processes_each_file_exactly_once_and_stamps_the_manifest() {
             all: true,
             order: RefreshOrder::Path,
             parallel: 1,
-            resume: Some(ResumePolicy::Resume),
+            pass: Some(PassChoice::Auto),
             buffer_mib: 1,
             ..RefreshOptions::default()
         },
@@ -891,10 +907,29 @@ fn inv9_resume_processes_each_file_exactly_once_and_stamps_the_manifest() {
     all_done.sort_unstable();
     assert_eq!(all_done, ["r0.bin", "r1.bin", "r2.bin", "r3.bin"]);
 
-    // Success cleanup: journal removed, manifest stamped.
-    assert!(!Journal::exists(root), "completed pass removes the journal");
+    // Success cleanup: the coverage record STAYS (the store is the per-file
+    // record of the two long phases) and the manifest stamp carries the
+    // continued pass date.
+    assert!(
+        passes::store_exists(root),
+        "the completed pass keeps its coverage record"
+    );
+    let final_state = passes::latest_pass(root, PassPhase::Refresh)
+        .expect("store readable")
+        .expect("the continued pass is recorded");
+    for rel in ["r0.bin", "r1.bin", "r2.bin", "r3.bin"] {
+        assert_eq!(
+            final_state.results.get(rel).map(String::as_str),
+            Some(RESULT_DONE),
+            "every target stamped done of pass X: {rel}"
+        );
+    }
     let (header, _) = read_manifest(&manifest_path).expect("read 2");
-    assert!(header.last_refreshed.is_some(), "full success stamps it");
+    assert_eq!(
+        header.last_refreshed.as_deref(),
+        Some(final_state.pass.as_str()),
+        "full success stamps the pass date"
+    );
     // Contents intact everywhere (D1).
     for (rel, content) in &originals {
         assert_eq!(fs::read(root.join(rel)).expect("read"), *content);
@@ -940,8 +975,22 @@ fn inv10_locked_file_is_skipped_without_a_wear_guard_stop() {
     // Locked is an ordinary skip: not a wear-guard stop (exit 7 territory).
     assert!(!run.stopped_by_wear_guard);
     assert_eq!(run.wear.bytes_written, 70 * 1024);
-    // Success cleanup happened despite the skip.
-    assert!(!Journal::exists(root));
+    // Success cleanup happened despite the skip: the locked file carries a
+    // `locked` resolution (never blocks completion), the written one a stamp.
+    assert!(passes::store_exists(root));
+    let state = passes::latest_pass(root, PassPhase::Refresh)
+        .expect("store readable")
+        .expect("the pass is recorded");
+    assert_eq!(
+        state.results.get("l0.bin").map(String::as_str),
+        Some("locked"),
+        "locked is a resolution, not a stamp"
+    );
+    assert_eq!(
+        state.results.get("l1.bin").map(String::as_str),
+        Some(RESULT_DONE)
+    );
+    assert_eq!(state.results.len(), 2, "the pass is complete");
     // The locked file is untouched.
     assert_eq!(fs::read(root.join("l0.bin")).expect("read"), held);
     assert_eq!(fs::read(root.join("l1.bin")).expect("read"), free);
@@ -1006,7 +1055,16 @@ fn inv11_corrupted_excluded_without_force_and_rewritten_with_force() {
     assert_eq!(plain.processed_of_total, (0, 0));
     assert_eq!(fs::read(&path).expect("read"), corrupt);
     assert_eq!(mtime_nanos(&path), entry_mtime);
-    assert!(!Journal::exists(root), "the (empty) pass completed cleanly");
+    // The (empty) pass completed cleanly: the excluded file carries its
+    // `corrupted` resolution, the pass is complete, nothing was stamped.
+    let plain_state = passes::latest_pass(root, PassPhase::Refresh)
+        .expect("store readable")
+        .expect("the pass is recorded");
+    assert_eq!(
+        plain_state.results.get("c0.bin").map(String::as_str),
+        Some("corrupted"),
+        "the D5 exclusion is recorded as a resolution"
+    );
 
     // With force: rewritten knowingly; the outcome stays CorruptedAfterRewrite
     // and the bytes on disk are still the corrupt ones (same bytes, D1).
@@ -1033,7 +1091,15 @@ fn inv11_corrupted_excluded_without_force_and_rewritten_with_force() {
         "the §7 re-verify keeps reporting the corruption"
     );
     assert_eq!(fs::read(&path).expect("read 2"), corrupt);
-    assert!(!Journal::exists(root));
+    assert!(passes::store_exists(root));
+    let forced_state = passes::latest_pass(root, PassPhase::Refresh)
+        .expect("store readable")
+        .expect("the forced pass is recorded");
+    assert_eq!(
+        forced_state.results.get("c0.bin").map(String::as_str),
+        Some(RESULT_DONE),
+        "the knowingly rewritten file is stamped"
+    );
 }
 
 // ---- invariant 12: RAM-constancy — the buffer never tracks the file size -------
@@ -1096,7 +1162,7 @@ fn inv12_large_file_streams_through_the_fixed_small_buffer() {
         );
     }
     assert_eq!(run.wear.bytes_written, (tiny_len + huge_len) as u64);
-    assert!(!Journal::exists(root));
+    assert!(passes::store_exists(root), "the coverage record stays");
 }
 
 // ---- bonus (real handle coverage): Locked in a real run ----------------------

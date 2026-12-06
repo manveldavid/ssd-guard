@@ -15,7 +15,7 @@ use sg_core::traits::{
     BusKind, DeviceId, DeviceInfo, DeviceProbe, DiskIdentity, MediaKind, VolumePath,
 };
 use sg_core::verify::{run_verify, VerifyOptions};
-use sg_core::wizard::{is_interactive, run, UiCtx, WizardDeps, WizardUi};
+use sg_core::wizard::{is_interactive, run, UiCtx, WizardDeps};
 use sg_core::MANIFEST_DIR_NAME;
 use sg_win::{WindowsFileExt, WindowsProbe};
 

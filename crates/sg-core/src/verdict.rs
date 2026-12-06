@@ -18,6 +18,7 @@
 
 use serde::Serialize;
 
+use crate::passes::PassFacts;
 use crate::smart::SmartReport;
 use crate::verify::{VerifyResult, VerifyStats};
 
@@ -38,6 +39,10 @@ pub const RULE_BASELINE_CREATED: &str = "baseline_created";
 pub const FACT_SMART: &str = "smart";
 pub const FACT_VERIFY: &str = "verify";
 pub const FACT_AGE: &str = "age";
+/// Pass-coverage fact (owner feature "Продолжить", 2026-12-06, requirement
+/// 5: the owner must SEE the fact of full read/rewrite coverage — «проход
+/// от <дата>, N из M файлов»).
+pub const FACT_PASS: &str = "pass";
 
 /// Overall verdict status (VERDICT.md "Statuses"); serialized lowercase.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -192,6 +197,15 @@ pub struct VerdictInput {
     pub last_refresh_months_ago: Option<f64>,
     /// Number of entries in the baseline manifest; `None` = first run.
     pub files_in_baseline: Option<u64>,
+    /// Pass-store coverage of the verify (read) pass — owner feature of
+    /// 2026-12-06. `None` = no store data (a point run, a foreign manifest,
+    /// or a volume last touched by a pre-store binary).
+    pub verify_pass: Option<PassFacts>,
+    /// Pass-store coverage of the refresh (rewrite) pass; when phase 2 did
+    /// not run in this session, the caller supplies the latest refresh pass
+    /// recorded in the store, so the coverage of the LAST pass stays
+    /// visible.
+    pub refresh_pass: Option<PassFacts>,
     /// Scan root for the rule-4 `command`; `None` renders `command: null`.
     pub root: Option<String>,
     /// Thresholds (VERDICT.md table "Threshold values").
@@ -396,6 +410,28 @@ pub fn evaluate(input: &VerdictInput) -> Verdict {
         }
         None => {}
     }
+    // Pass-coverage facts (owner requirement 5 of 2026-12-06): «проход от
+    // <дата>, N из M файлов» for both phases. Conditional on store data —
+    // the machine form stays byte-identical for inputs without a pass
+    // store, so the golden documents are untouched.
+    if let Some(pass) = &input.verify_pass {
+        facts.push(fact(
+            FACT_PASS,
+            format!(
+                "verify pass from {}: {}/{} files",
+                pass.date, pass.stamped, pass.total
+            ),
+        ));
+    }
+    if let Some(pass) = &input.refresh_pass {
+        facts.push(fact(
+            FACT_PASS,
+            format!(
+                "refresh pass from {}: {}/{} files",
+                pass.date, pass.stamped, pass.total
+            ),
+        ));
+    }
 
     Verdict {
         status,
@@ -465,6 +501,8 @@ mod tests {
             verify,
             last_refresh_months_ago: None,
             files_in_baseline: None,
+            verify_pass: None,
+            refresh_pass: None,
             root: None,
             thresholds: VerdictThresholds::default(),
         }
@@ -498,6 +536,46 @@ mod tests {
         assert_eq!(verdict.recommendation.action, VerdictAction::Migrate);
         assert_eq!(verdict.recommendation.command, None);
         assert!(fact_texts(&verdict, FACT_SMART).contains(&"smart_status.passed=false"));
+    }
+
+    /// Pass-coverage facts (owner requirement 5 of 2026-12-06): the
+    /// store-backed coverage of both phases becomes kind="pass" facts
+    /// («проход от <дата>, N из M файлов»); a store-less input has none —
+    /// the machine form stays unchanged.
+    #[test]
+    fn pass_facts_become_kind_pass_and_are_absent_without_store_data() {
+        // Without store data: no pass facts at all.
+        let plain = evaluate(
+            &input(None, Some(verify_result(stats(3, 3, 0, 0)))).with_files_in_baseline(3),
+        );
+        assert!(fact_texts(&plain, FACT_PASS).is_empty());
+
+        // With store data: one fact per phase, in phase order, with the
+        // date and the stamped/total figures.
+        let mut store_input =
+            input(None, Some(verify_result(stats(3, 3, 0, 0)))).with_files_in_baseline(3);
+        store_input.verify_pass = Some(PassFacts {
+            phase: crate::passes::PassPhase::Verify,
+            date: "2027-01-01T00:00:00Z".to_owned(),
+            stamped: 2,
+            total: 3,
+            complete: false,
+        });
+        store_input.refresh_pass = Some(PassFacts {
+            phase: crate::passes::PassPhase::Refresh,
+            date: "2027-01-02T00:00:00Z".to_owned(),
+            stamped: 3,
+            total: 3,
+            complete: true,
+        });
+        let verdict = evaluate(&store_input);
+        let texts = fact_texts(&verdict, FACT_PASS);
+        assert_eq!(texts.len(), 2, "one fact per phase: {texts:?}");
+        assert_eq!(texts[0], "verify pass from 2027-01-01T00:00:00Z: 2/3 files");
+        assert_eq!(
+            texts[1],
+            "refresh pass from 2027-01-02T00:00:00Z: 3/3 files"
+        );
     }
 
     /// Rule 2: corrupted files -> Critical, restore from backup, the fact

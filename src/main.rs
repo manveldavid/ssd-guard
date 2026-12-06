@@ -18,7 +18,7 @@ use sg_core::contract::{
     eprint_message, print_envelope, write_envelope, ExitCode, JsonEnvelope, OutputSettings,
 };
 use sg_core::disks::format_size;
-use sg_core::journal::{Journal, ResumePolicy, JOURNAL_EXISTS_MSG};
+use sg_core::passes::{detect_unfinished, PassChoice, PassPhase, PASS_EXISTS_MSG};
 use sg_core::raw::{run_raw_read, RawReadDeps, RawReadProgress, RawReadRun};
 use sg_core::refresh::{
     build_refresh_result_json, render_summary as render_refresh_summary, RefreshOptions,
@@ -126,12 +126,15 @@ struct RefreshArgs {
     #[arg(long)]
     dry_run: bool,
 
-    /// Continue the interrupted run recorded in the refresh journal.
-    #[arg(long, conflicts_with = "fresh")]
-    resume: bool,
+    /// Continue the unfinished pass recorded in the pass store, skipping the
+    /// verify sub-phase (the interrupted pass started with a fresh verify;
+    /// per-file recheck + re-verify keep every rewrite safe). `--resume` is
+    /// the old spelling.
+    #[arg(long = "continue", visible_alias = "resume", conflicts_with = "fresh")]
+    continue_run: bool,
 
-    /// Discard the refresh journal of an interrupted run and start over.
-    #[arg(long, conflicts_with = "resume")]
+    /// Discard the interrupted pass's records and start over with a new date.
+    #[arg(long, conflicts_with = "continue_run")]
     fresh: bool,
 
     /// Wear guard: hard ceiling of written bytes for this run (exit 7 when
@@ -188,6 +191,13 @@ enum Command {
         /// (1..8, default 4). The report is identical for any value.
         #[arg(long, value_name = "N")]
         parallel: Option<usize>,
+        /// Continue the unfinished verify pass recorded in the pass store
+        /// (files already read are skipped; the pass date is preserved).
+        #[arg(long = "continue", conflicts_with = "fresh")]
+        continue_run: bool,
+        /// Discard the interrupted verify pass's records and start over.
+        #[arg(long, conflicts_with = "continue_run")]
+        fresh: bool,
     },
     /// In-place refresh: rewrite the same file bytes to refresh NAND charge.
     Refresh(RefreshArgs),
@@ -224,6 +234,13 @@ enum Command {
         /// (1..8, default 4); forwarded to the verify phase.
         #[arg(long, value_name = "N")]
         parallel: Option<usize>,
+        /// Continue the unfinished refresh pass recorded in the pass store
+        /// (the phase-2 stage skips already-rewritten files).
+        #[arg(long = "continue", conflicts_with = "fresh")]
+        continue_run: bool,
+        /// Discard the interrupted refresh pass's records and start over.
+        #[arg(long, conflicts_with = "continue_run")]
+        fresh: bool,
     },
 }
 
@@ -237,6 +254,10 @@ struct RunArgs {
     /// Verify-phase hashing workers (validated 1..8, default 4; the refresh
     /// phase keeps its own REFRESH.md default of 2).
     parallel: usize,
+    /// Pass-store choice forwarded to the refresh stage (`--continue` /
+    /// `--fresh`); the verify stage always continues an unfinished pass
+    /// silently (instrumental, read-only).
+    pass: Option<PassChoice>,
 }
 
 impl Command {
@@ -284,7 +305,15 @@ fn main() {
             path,
             out,
             parallel,
-        }) => cmd_verify(&path, out.as_deref(), parallel, &settings),
+            continue_run,
+            fresh,
+        }) => cmd_verify(
+            &path,
+            out.as_deref(),
+            parallel,
+            pass_choice_from_flags(continue_run, fresh),
+            &settings,
+        ),
         Some(Command::Refresh(args)) => cmd_refresh(&args, &settings),
         Some(Command::RawRead { device }) => cmd_raw_read(&device, &settings),
         Some(Command::Selftest { device, level }) => cmd_selftest(&device, level, &settings),
@@ -293,6 +322,8 @@ fn main() {
             refresh,
             yes,
             parallel,
+            continue_run,
+            fresh,
         }) => match resolve_verify_workers(parallel) {
             Ok(workers) => cmd_run(
                 &RunArgs {
@@ -300,6 +331,7 @@ fn main() {
                     refresh,
                     yes,
                     parallel: workers,
+                    pass: pass_choice_from_flags(continue_run, fresh),
                 },
                 &settings,
             ),
@@ -1187,6 +1219,38 @@ fn resolve_pass_path(path: &str) -> PassTarget {
 /// exit code.
 type VerifyOutcome = (Result<VerifyRun, SgError>, ExitCode);
 
+/// True when an unfinished refresh pass exists on the volume (the catalog is
+/// the manifest entry list). An unreadable or missing manifest reports
+/// `false` — the normal flow surfaces that problem with its own message.
+fn refresh_pass_unfinished(root: &Path, settings: &OutputSettings) -> bool {
+    let manifest_path = settings
+        .manifest
+        .clone()
+        .unwrap_or_else(|| default_manifest_path(root));
+    let entries = match sg_core::read_manifest(&manifest_path) {
+        Ok((_, entries)) => entries,
+        Err(_) => return false,
+    };
+    let catalog: Vec<String> = entries.iter().map(|entry| entry.path.clone()).collect();
+    detect_unfinished(root, PassPhase::Refresh, &catalog)
+        .map(|found| found.is_some())
+        .unwrap_or(false)
+}
+
+/// Latest refresh-pass coverage in the store (the verdict's rewrite-
+/// coverage fact when phase 2 did not run yet in this session); `None` = no
+/// store data.
+fn refresh_pass_facts_for_verdict(
+    root: &Path,
+    entries: &[sg_core::ManifestEntry],
+) -> Option<sg_core::PassFacts> {
+    let catalog: Vec<String> = entries.iter().map(|entry| entry.path.clone()).collect();
+    sg_core::latest_pass(root, sg_core::PassPhase::Refresh)
+        .ok()
+        .flatten()
+        .map(|state| sg_core::pass_facts(&state, &catalog))
+}
+
 /// Resolves the verify `--parallel` knob (verify and run subcommands):
 /// absent → [`sg_core::verify::DEFAULT_WORKERS`], otherwise validated
 /// strictly — 0 and anything above 8 are [`SgError::InvalidArgs`] (owner
@@ -1202,13 +1266,14 @@ fn resolve_verify_workers(parallel: Option<usize>) -> Result<usize, SgError> {
 /// The `verify <path>` subcommand (UX.md): verify files against the checksum
 /// manifest, creating or updating it as part of the pass. Exit codes: 2 when
 /// corrupted files were found (data untouched), 1 for fatal errors (missing
-/// root, unreadable manifest, invalid --parallel, ...), 0 otherwise. A
-/// report (txt+json) is written only with an explicit `--out` (UX.md
-/// "Отчёты").
+/// root, unreadable manifest, invalid --parallel, an unfinished pass without
+/// --continue/--fresh, ...), 0 otherwise. A report (txt+json) is written
+/// only with an explicit `--out` (UX.md "Отчёты").
 fn cmd_verify(
     path: &str,
     out: Option<&str>,
     parallel: Option<usize>,
+    pass: Option<PassChoice>,
     settings: &OutputSettings,
 ) -> u8 {
     // Argument checks that must fail before any long pass starts.
@@ -1231,7 +1296,7 @@ fn cmd_verify(
         .then_some(&cb_storage as &(dyn Fn(VerifyProgress) + Sync));
 
     let target = resolve_pass_path(path);
-    let (run, exit) = perform_verify(&target, settings, workers, on_progress);
+    let (run, exit) = perform_verify(&target, settings, workers, on_progress, pass);
 
     progress_slot.finish();
 
@@ -1303,14 +1368,16 @@ fn write_subcommand_report(out: &str, data: &mut sg_core::ReportData, settings: 
 
 /// Runs the verify pass on the platform backend and maps the outcome to the
 /// stable exit code (corruption → 2, errors → their own mapping). `workers`
-/// is the validated `--parallel` knob (1..8, default 4).
+/// is the validated `--parallel` knob (1..8, default 4); `pass` is the
+/// pass-store choice (`None` = the strict core default).
 fn perform_verify(
     target: &PassTarget,
     settings: &OutputSettings,
     workers: usize,
     on_progress: Option<&(dyn Fn(VerifyProgress) + Sync)>,
+    pass: Option<PassChoice>,
 ) -> VerifyOutcome {
-    match verify_backend(target, settings, workers, on_progress) {
+    match verify_backend(target, settings, workers, on_progress, pass) {
         Ok(run) => {
             let exit = exit_code_for_result(&run.result);
             (Ok(run), exit)
@@ -1332,6 +1399,7 @@ fn verify_backend(
     settings: &OutputSettings,
     workers: usize,
     on_progress: Option<&(dyn Fn(VerifyProgress) + Sync)>,
+    pass: Option<PassChoice>,
 ) -> Result<VerifyRun, SgError> {
     let root = &target.root;
     let manifest_path = settings
@@ -1344,6 +1412,7 @@ fn verify_backend(
     options.workers = workers;
     options.on_progress = on_progress;
     options.point_file = target.point_file.as_deref();
+    options.pass = pass;
     let run = sg_core::verify::run_verify(root, &manifest_path, options)?;
     // Hide only the default layout directory: with `--manifest <path>` the
     // parent folder belongs to the user.
@@ -1363,6 +1432,7 @@ fn verify_backend(
     settings: &OutputSettings,
     workers: usize,
     on_progress: Option<&(dyn Fn(VerifyProgress) + Sync)>,
+    pass: Option<PassChoice>,
 ) -> Result<VerifyRun, SgError> {
     let root = &target.root;
     let manifest_path = settings
@@ -1375,6 +1445,7 @@ fn verify_backend(
     options.workers = workers;
     options.on_progress = on_progress;
     options.point_file = target.point_file.as_deref();
+    options.pass = pass;
     sg_core::verify::run_verify(root, &manifest_path, options)
 }
 
@@ -1385,6 +1456,7 @@ fn verify_backend(
     _settings: &OutputSettings,
     _workers: usize,
     _on_progress: Option<&(dyn Fn(VerifyProgress) + Sync)>,
+    _pass: Option<PassChoice>,
 ) -> Result<VerifyRun, SgError> {
     Err(SgError::Unimplemented(
         "verify is not implemented on this platform yet".to_owned(),
@@ -1668,6 +1740,20 @@ fn emit_verify_human<W: Write, E: Write>(
     Ok(())
 }
 
+/// The CLI `--continue` / `--fresh` flags as a pass-store choice: `Auto`
+/// continues the unfinished pass (or starts fresh when there is none),
+/// `Fresh` forces a new pass; no flag → `None` (the strict core default:
+/// an unfinished pass refuses the run, UX.md §1).
+fn pass_choice_from_flags(continue_run: bool, fresh: bool) -> Option<PassChoice> {
+    if continue_run {
+        Some(PassChoice::Auto)
+    } else if fresh {
+        Some(PassChoice::Fresh)
+    } else {
+        None
+    }
+}
+
 /// Normalized parameters of one `refresh` run (the CLI-agnostic core of the
 /// subcommand; tests drive this directly).
 #[derive(Debug, Clone)]
@@ -1675,7 +1761,13 @@ struct RefreshParams {
     all: bool,
     age_months: Option<f64>,
     dry_run: bool,
-    resume: Option<ResumePolicy>,
+    /// The pass-store choice for the refresh stage.
+    pass: Option<PassChoice>,
+    /// `--continue`: the refresh stage runs directly from the manifest —
+    /// the interrupted pass started with a fresh verify, and per-file
+    /// recheck + re-verify keep every rewrite safe (REFRESH.md §2/§7) — so
+    /// the hours-long verify sub-phase is skipped on the resume path.
+    skip_verify: bool,
     max_writes: Option<u64>,
     parallel: usize,
     buffer_mib: u8,
@@ -1689,13 +1781,8 @@ impl RefreshParams {
             all: args.all,
             age_months: None, // resolved by `resolve_age` before the run
             dry_run: args.dry_run,
-            resume: if args.resume {
-                Some(ResumePolicy::Resume)
-            } else if args.fresh {
-                Some(ResumePolicy::Fresh)
-            } else {
-                None
-            },
+            pass: pass_choice_from_flags(args.continue_run, args.fresh),
+            skip_verify: args.continue_run,
             max_writes: args.max_writes,
             parallel: args.parallel.unwrap_or(sg_core::DEFAULT_PARALLEL),
             buffer_mib: args.buffer_mib.unwrap_or(sg_core::DEFAULT_BUFFER_MIB),
@@ -1761,11 +1848,18 @@ fn cmd_refresh(args: &RefreshArgs, settings: &OutputSettings) -> u8 {
         None => None,
     };
     let target = resolve_pass_path(&args.path);
-    // The journal refusal (UX.md §1: subcommands never ask questions) fires
-    // before the verify pass, so a resumed run does not pay for a full
-    // verify just to hear the error. Dry-run writes nothing and skips it.
-    if !args.dry_run && Journal::exists(&target.root) && !args.resume && !args.fresh {
-        let error = SgError::InvalidArgs(JOURNAL_EXISTS_MSG.to_owned());
+    // The unfinished-pass refusal (UX.md §1: subcommands never ask) fires
+    // before the verify pass, so a refused run does not pay for it. Cheap
+    // gate first: no store → nothing to refuse. With a store, the manifest
+    // read (seconds) stands between the caller and a wasted hours-long
+    // verify. `--continue`/`--fresh` and `--dry-run` skip the check.
+    if !args.dry_run
+        && !args.continue_run
+        && !args.fresh
+        && sg_core::store_exists(&target.root)
+        && refresh_pass_unfinished(&target.root, settings)
+    {
+        let error = SgError::InvalidArgs(PASS_EXISTS_MSG.to_owned());
         if settings.json {
             // The reason rides in `warnings` so agents see it verbatim
             // (UX.md §3: "все причины перечисляются в JSON").
@@ -1773,7 +1867,7 @@ fn cmd_refresh(args: &RefreshArgs, settings: &OutputSettings) -> u8 {
                 "refresh",
                 error.exit_code(),
                 serde_json::Value::Null,
-                vec![JOURNAL_EXISTS_MSG.to_owned()],
+                vec![PASS_EXISTS_MSG.to_owned()],
             );
             let _ = print_envelope(&envelope);
         } else {
@@ -1840,27 +1934,49 @@ fn perform_refresh(
     on_verify_progress: Option<&(dyn Fn(VerifyProgress) + Sync)>,
     on_refresh_progress: Option<&(dyn Fn(RefreshProgress) + Sync)>,
 ) -> (RefreshOutcome, ExitCode) {
-    // Phase 1: the verify pass (always run by the CLI — ARCHITECTURE.md
-    // refresh.rs: refresh requires an actual VerifyResult of this session).
-    // The verify phase keeps the core default parallelism (4): `refresh
-    // --parallel` tunes the phase-2 write pool (REFRESH.md §3), not this
-    // read pass.
-    let verify_run = match verify_backend(
-        target,
-        settings,
-        sg_core::verify::DEFAULT_WORKERS,
-        on_verify_progress,
-    ) {
-        Ok(run) => run,
-        Err(error) => {
-            let exit = error.exit_code();
-            return (
-                RefreshOutcome::Failed {
-                    verify: None,
-                    error,
-                },
-                exit,
-            );
+    // Phase 1: the verify pass — ALWAYS run by the plain/fresh flow
+    // (ARCHITECTURE.md refresh.rs: refresh requires an actual VerifyResult
+    // of this session), SKIPPED by `--continue`: the interrupted pass
+    // started with a fresh verify and every file is re-checked (size+mtime)
+    // and re-hashed during the rewrite itself (REFRESH.md §2/§7), so the
+    // resume path runs directly from the manifest. The verify phase keeps
+    // the core default parallelism (4): `refresh --parallel` tunes the
+    // phase-2 write pool (REFRESH.md §3), not this read pass.
+    let verify_run = if params.skip_verify {
+        match continue_verify_run(target, settings) {
+            Ok(run) => run,
+            Err(error) => {
+                let exit = error.exit_code();
+                return (
+                    RefreshOutcome::Failed {
+                        verify: None,
+                        error,
+                    },
+                    exit,
+                );
+            }
+        }
+    } else {
+        match verify_backend(
+            target,
+            settings,
+            sg_core::verify::DEFAULT_WORKERS,
+            on_verify_progress,
+            // Instrumental read pass: an unfinished verify pass of a
+            // previous session continues silently, never refuses.
+            Some(PassChoice::Auto),
+        ) {
+            Ok(run) => run,
+            Err(error) => {
+                let exit = error.exit_code();
+                return (
+                    RefreshOutcome::Failed {
+                        verify: None,
+                        error,
+                    },
+                    exit,
+                );
+            }
         }
     };
     match run_refresh_pass(&verify_run, params, settings, on_refresh_progress) {
@@ -1883,6 +1999,30 @@ fn perform_refresh(
             )
         }
     }
+}
+
+/// The stand-in verify run of the `--continue` path: the manifest entries
+/// are the last known state (they stand in as matched — the same synthesis
+/// the wizard's phase-1 decline path uses), no tree scan, no hashing. The
+/// stats stay zero: nothing was verified THIS session, and the envelope's
+/// identity is null (no probe ran) — the honest shape of a resume path.
+fn continue_verify_run(
+    target: &PassTarget,
+    settings: &OutputSettings,
+) -> Result<VerifyRun, SgError> {
+    let manifest_path = settings
+        .manifest
+        .clone()
+        .unwrap_or_else(|| default_manifest_path(&target.root));
+    let (_, entries) = sg_core::read_manifest(&manifest_path)?;
+    Ok(VerifyRun {
+        root: target.root.clone(),
+        identity: None,
+        fresh: false,
+        foreign: false,
+        result: sg_core::wizard::synth_verify_from_entries(&entries),
+        pass: None,
+    })
 }
 
 /// The refresh pass over the platform backend: manifest entries are re-read
@@ -1922,7 +2062,7 @@ fn run_refresh_pass(
         order: params.order,
         force: params.force,
         max_writes: params.max_writes,
-        resume: params.resume,
+        pass: params.pass.clone(),
     };
     sg_core::refresh::refresh_targets(&verify_run.result, &deps, options, on_refresh_progress)
 }
@@ -1962,7 +2102,7 @@ fn run_refresh_pass(
         order: params.order,
         force: params.force,
         max_writes: params.max_writes,
-        resume: params.resume,
+        pass: params.pass.clone(),
     };
     sg_core::refresh::refresh_targets(&verify_run.result, &deps, options, on_refresh_progress)
 }
@@ -2162,11 +2302,17 @@ fn perform_run(
 ) -> (RunOutcome, ExitCode) {
     let target = resolve_pass_path(&args.path);
 
-    // The journal refusal mirrors the refresh subcommand: phase 2 would be
-    // refused anyway, so the run refuses before the verify pass (UX.md §1:
-    // subcommands never ask; the reason rides in warnings for agents).
-    if args.refresh && args.yes && Journal::exists(&target.root) {
-        let error = SgError::InvalidArgs(JOURNAL_EXISTS_MSG.to_owned());
+    // The unfinished-pass refusal mirrors the refresh subcommand: phase 2
+    // would be refused anyway, so the run refuses before the verify pass
+    // (UX.md §1: subcommands never ask; the reason rides in warnings for
+    // agents). `--continue`/`--fresh` carry the explicit choice.
+    if args.refresh
+        && args.yes
+        && args.pass.is_none()
+        && sg_core::store_exists(&target.root)
+        && refresh_pass_unfinished(&target.root, settings)
+    {
+        let error = SgError::InvalidArgs(PASS_EXISTS_MSG.to_owned());
         let exit = error.exit_code();
         if settings.json {
             let mut stdout = std::io::stdout().lock();
@@ -2176,7 +2322,7 @@ fn perform_run(
                     "run",
                     exit,
                     serde_json::Value::Null,
-                    vec![JOURNAL_EXISTS_MSG.to_owned()],
+                    vec![PASS_EXISTS_MSG.to_owned()],
                 ),
             );
         } else {
@@ -2202,8 +2348,15 @@ fn perform_run(
     };
 
     // Stage 2 (verify, read-only) — with the run's `--parallel` knob
-    // (validated in main(); 4 by default).
-    let verify_run = match verify_backend(&target, settings, args.parallel, on_verify_progress) {
+    // (validated in main(); 4 by default). Instrumental read pass: an
+    // unfinished verify pass continues silently (progress is preserved).
+    let verify_run = match verify_backend(
+        &target,
+        settings,
+        args.parallel,
+        on_verify_progress,
+        Some(PassChoice::Auto),
+    ) {
         Ok(run) => run,
         Err(error) => {
             let exit = error.exit_code();
@@ -2234,6 +2387,8 @@ fn perform_run(
         verify: Some(verify_run.result.clone()),
         last_refresh_months_ago: facts.last_refresh_months_ago,
         files_in_baseline: facts.files_in_baseline,
+        verify_pass: verify_run.pass.clone(),
+        refresh_pass: refresh_pass_facts_for_verdict(&target.root, &facts.entries),
         root: Some(target.root.to_string_lossy().into_owned()),
         thresholds: sg_core::VerdictThresholds::default(),
     };
@@ -2264,7 +2419,13 @@ fn perform_run(
                 verdict.rule_id
             ));
         } else {
-            match run_refresh_stage(&verify_run, &facts, settings, on_refresh_progress) {
+            match run_refresh_stage(
+                &verify_run,
+                &facts,
+                settings,
+                on_refresh_progress,
+                args.pass.clone(),
+            ) {
                 Ok(run) => {
                     if run.stopped_by_wear_guard {
                         warnings.push(SgError::WearGuardLimit.to_string());
@@ -2332,6 +2493,7 @@ fn run_refresh_stage(
     facts: &sg_core::ManifestFacts,
     settings: &OutputSettings,
     on_refresh_progress: Option<&(dyn Fn(RefreshProgress) + Sync)>,
+    pass: Option<PassChoice>,
 ) -> Result<RefreshRun, SgError> {
     let root = verify_run.root.clone();
     let manifest_path = settings
@@ -2358,7 +2520,7 @@ fn run_refresh_stage(
         order: RefreshOrder::default(),
         force: false,
         max_writes: None,
-        resume: None,
+        pass,
     };
     sg_core::refresh_targets(&verify_run.result, &deps, options, on_refresh_progress)
 }
@@ -2370,6 +2532,7 @@ fn run_refresh_stage(
     facts: &sg_core::ManifestFacts,
     settings: &OutputSettings,
     on_refresh_progress: Option<&(dyn Fn(RefreshProgress) + Sync)>,
+    pass: Option<PassChoice>,
 ) -> Result<RefreshRun, SgError> {
     let root = verify_run.root.clone();
     let manifest_path = settings
@@ -2396,7 +2559,7 @@ fn run_refresh_stage(
         order: RefreshOrder::default(),
         force: false,
         max_writes: None,
-        resume: None,
+        pass,
     };
     sg_core::refresh_targets(&verify_run.result, &deps, options, on_refresh_progress)
 }
@@ -2408,6 +2571,7 @@ fn run_refresh_stage(
     _facts: &sg_core::ManifestFacts,
     _settings: &OutputSettings,
     _on_refresh_progress: Option<&(dyn Fn(RefreshProgress) + Sync)>,
+    _pass: Option<PassChoice>,
 ) -> Result<RefreshRun, SgError> {
     Err(SgError::Unimplemented(
         "refresh is not implemented on this platform yet".to_owned(),
@@ -2677,6 +2841,7 @@ fn guess_command(args: &[OsString]) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use clap::CommandFactory;
 
     fn empty_refresh_args() -> RefreshArgs {
         RefreshArgs {
@@ -2684,7 +2849,7 @@ mod tests {
             all: false,
             age: None,
             dry_run: false,
-            resume: false,
+            continue_run: false,
             fresh: false,
             max_writes: None,
             parallel: None,
@@ -2963,6 +3128,18 @@ mod tests {
         assert_eq!(guess_command(&args), "unknown");
     }
 
+    /// The derived clap Command must pass its own debug assertions: a
+    /// `conflicts_with` naming a nonexistent argument id (e.g. the flag
+    /// string "continue" instead of the field id "continue_run") panics at
+    /// command build time in debug builds — every subcommand dies before
+    /// doing anything (found by the 2026-12-06 live smoke).
+    #[test]
+    fn clap_command_builds_with_debug_assertions() {
+        let mut command = Cli::command();
+        command.build();
+        command.debug_assert();
+    }
+
     #[test]
     fn subcommand_names_cover_full_surface() {
         let stub_names: [&str; 8] = [
@@ -2976,6 +3153,8 @@ mod tests {
                 path: String::new(),
                 out: None,
                 parallel: None,
+                continue_run: false,
+                fresh: false,
             }
             .name(),
             Command::Refresh(empty_refresh_args()).name(),
@@ -2993,6 +3172,8 @@ mod tests {
                 refresh: false,
                 yes: false,
                 parallel: None,
+                continue_run: false,
+                fresh: false,
             }
             .name(),
         ];
@@ -3662,6 +3843,7 @@ mod tests {
                     },
                     warnings: vec![sg_core::verify::FOREIGN_MANIFEST_WARNING.to_owned()],
                 },
+                pass: None,
             }
         }
 
@@ -3826,6 +4008,7 @@ mod tests {
                     fresh: true,
                     foreign: false,
                     result,
+                    pass: None,
                 }),
                 refresh: Box::new(RefreshRun {
                     results: vec![sg_core::refresh::RefreshFileResult {
@@ -3837,6 +4020,7 @@ mod tests {
                     stopped_by_wear_guard: stopped,
                     processed_of_total: (1, 1),
                     journal_used_resume: false,
+                    pass: None,
                 }),
             }
         }
@@ -3871,7 +4055,7 @@ mod tests {
                 all: true,
                 age: Some("1y".to_owned()),
                 dry_run: true,
-                resume: true,
+                continue_run: true,
                 fresh: false,
                 max_writes: Some(1000),
                 parallel: Some(5),
@@ -3884,7 +4068,8 @@ mod tests {
             // `--all` overrides any age: the age resolver drops it.
             params.age_months = if args.all { None } else { params.age_months };
             assert!((params.all && params.age_months.is_none() && params.dry_run));
-            assert_eq!(params.resume, Some(ResumePolicy::Resume));
+            assert_eq!(params.pass, Some(PassChoice::Auto));
+            assert!(params.skip_verify, "--continue skips the verify sub-phase");
             assert_eq!(params.max_writes, Some(1000));
             assert_eq!(params.parallel, 5);
             assert_eq!(params.buffer_mib, 2);
@@ -3894,7 +4079,8 @@ mod tests {
             // Defaults: no flags → the documented REFRESH.md §10 defaults.
             let defaults = RefreshParams::from_args(&empty_refresh_args());
             assert!(!defaults.all && !defaults.dry_run && !defaults.force);
-            assert_eq!(defaults.resume, None);
+            assert_eq!(defaults.pass, None);
+            assert!(!defaults.skip_verify);
             assert_eq!(defaults.max_writes, None);
             assert_eq!(defaults.parallel, sg_core::DEFAULT_PARALLEL);
             assert_eq!(defaults.buffer_mib, sg_core::DEFAULT_BUFFER_MIB);
@@ -3985,7 +4171,7 @@ mod tests {
                 "{text}"
             );
             assert!(text.contains("Written 3 B; processed 1 of 1"));
-            assert!(text.contains("Resumed from the journal"));
+            assert!(text.contains("Continued the earlier interrupted pass"));
         }
 
         #[test]
@@ -4001,14 +4187,15 @@ mod tests {
                         stats: VerifyStats::default(),
                         warnings: Vec::new(),
                     },
+                    pass: None,
                 })),
-                error: SgError::InvalidArgs(sg_core::JOURNAL_EXISTS_MSG.to_owned()),
+                error: SgError::InvalidArgs(sg_core::PASS_EXISTS_MSG.to_owned()),
             };
             let mut out = Vec::new();
             let mut err_out = Vec::new();
             emit_refresh_human(&mut out, &mut err_out, &outcome).unwrap();
             let stderr = String::from_utf8(err_out).unwrap();
-            assert!(stderr.contains("journal exists: pass --resume or --fresh"));
+            assert!(stderr.contains("unfinished pass found: pass --continue or --fresh"));
             let stdout = String::from_utf8(out).unwrap();
             assert!(stdout.contains("Verify R:"));
         }
@@ -4039,7 +4226,8 @@ mod tests {
                 all: false,
                 age_months: Some(6.0),
                 dry_run: false,
-                resume: None,
+                pass: None,
+                skip_verify: false,
                 max_writes: None,
                 parallel: 1,
                 buffer_mib: 1,
@@ -4104,7 +4292,10 @@ mod tests {
             let envelope_json = envelope(&outcome, exit);
             assert_eq!(envelope_json["ok"], serde_json::Value::Bool(true));
             assert_eq!(envelope_json["command"], "refresh");
-            assert!(!Journal::exists(root), "the journal must be removed");
+            assert!(
+                sg_core::store_exists(root),
+                "the pass store keeps the coverage record"
+            );
             let (header, _) =
                 sg_core::manifest::read_manifest(&manifest_of(root)).expect("manifest");
             assert!(
@@ -4162,7 +4353,7 @@ mod tests {
                     "{rel} byte-identical"
                 );
             }
-            assert!(!Journal::exists(root));
+            assert!(sg_core::store_exists(root));
             let (header, _) =
                 sg_core::manifest::read_manifest(&manifest_of(root)).expect("manifest 2");
             assert!(header.last_refreshed.is_some());
@@ -4184,6 +4375,7 @@ mod tests {
                 &settings(true),
                 sg_core::verify::DEFAULT_WORKERS,
                 None,
+                None,
             );
             assert_eq!(exit, ExitCode::Success);
             assert!(run.expect("ok").fresh);
@@ -4191,6 +4383,7 @@ mod tests {
                 &resolve_pass_path(&args.path),
                 &settings(true),
                 sg_core::verify::DEFAULT_WORKERS,
+                None,
                 None,
             );
             assert_eq!(exit, ExitCode::Success);
@@ -4223,7 +4416,10 @@ mod tests {
                 envelope["result"]["refresh"]["stopped_by_wear_guard"],
                 serde_json::Value::Bool(true)
             );
-            assert!(Journal::exists(root));
+            assert!(
+                sg_core::store_exists(root),
+                "the stopped pass keeps its stamps"
+            );
             let (header, _) =
                 sg_core::manifest::read_manifest(&manifest_of(root)).expect("manifest");
             assert_eq!(header.last_refreshed, None, "no stamp on a stop");
@@ -4232,14 +4428,17 @@ mod tests {
             // never ask) — exit 1, before any pass runs.
             let refused = cmd_refresh(&args_for(root), &settings(true));
             assert_eq!(refused, ExitCode::ExecutionError.as_u8());
-            assert!(Journal::exists(root), "the refusal must keep the journal");
+            assert!(
+                sg_core::store_exists(root),
+                "the refusal must keep the stamps"
+            );
 
-            // The resume run (`--all --resume`) completes: g1.bin is the only
-            // pending target; the journal is removed and the manifest gets
-            // its stamp.
+            // The resume run (`--all --continue`) completes: g1.bin is the
+            // only pending target; the coverage record stays and the
+            // manifest gets its stamp.
             let mut params_resume = base_params();
             params_resume.all = true;
-            params_resume.resume = Some(ResumePolicy::Resume);
+            params_resume.pass = Some(PassChoice::Auto);
             let (outcome, exit) = perform_refresh(
                 &resolve_pass_path(&args.path),
                 &params_resume,
@@ -4258,7 +4457,7 @@ mod tests {
                 .map(|r| r.rel_path.as_str())
                 .collect();
             assert_eq!(rels, ["g1.bin"], "g0.bin was already done");
-            assert!(!Journal::exists(root));
+            assert!(sg_core::store_exists(root), "the coverage record stays");
             let (header, _) =
                 sg_core::manifest::read_manifest(&manifest_of(root)).expect("manifest 2");
             assert!(header.last_refreshed.is_some());
@@ -4282,11 +4481,13 @@ mod tests {
                 &settings(true),
                 sg_core::verify::DEFAULT_WORKERS,
                 None,
+                None,
             );
             let (run, exit) = perform_verify(
                 &resolve_pass_path(root.to_str().expect("utf8")),
                 &settings(true),
                 sg_core::verify::DEFAULT_WORKERS,
+                None,
                 None,
             );
             assert_eq!(exit, ExitCode::Success);
@@ -4363,6 +4564,7 @@ mod tests {
                 &resolve_pass_path(root.to_str().expect("utf8 tempdir")),
                 s,
                 sg_core::verify::DEFAULT_WORKERS,
+                None,
                 None,
             )
         }
@@ -4541,6 +4743,7 @@ mod tests {
                     &settings(true),
                     workers,
                     None,
+                    None,
                 );
                 (run.expect("ok run"), exit)
             };
@@ -4598,7 +4801,13 @@ mod tests {
             write_rel(root, "b.txt", b"second file");
 
             // Without --out: no report anywhere (the subcommand's default).
-            cmd_verify(root.to_str().expect("utf8"), None, None, &settings(true));
+            cmd_verify(
+                root.to_str().expect("utf8"),
+                None,
+                None,
+                None,
+                &settings(true),
+            );
             let stray: Vec<_> = std::fs::read_dir(root)
                 .expect("root")
                 .filter_map(Result::ok)
@@ -4613,6 +4822,7 @@ mod tests {
             cmd_verify(
                 root.to_str().expect("utf8"),
                 Some(base.to_str().expect("utf8")),
+                None,
                 None,
                 &settings(true),
             );
@@ -4745,6 +4955,7 @@ mod tests {
                     },
                     warnings: Vec::new(),
                 },
+                pass: None,
             }
         }
 
@@ -4767,6 +4978,8 @@ mod tests {
                 verify: Some(verify.result.clone()),
                 last_refresh_months_ago: Some(2.0),
                 files_in_baseline: Some(2),
+                verify_pass: None,
+                refresh_pass: None,
                 root: Some("E:\\".to_owned()),
                 thresholds: sg_core::VerdictThresholds::default(),
             };
@@ -5033,6 +5246,7 @@ mod tests {
                 refresh,
                 yes,
                 parallel: sg_core::verify::DEFAULT_WORKERS,
+                pass: None,
             }
         }
 
@@ -5099,6 +5313,7 @@ mod tests {
                     &settings(true),
                     sg_core::verify::DEFAULT_WORKERS,
                     None,
+                    None,
                 );
                 assert_eq!(baseline_exit, ExitCode::Success);
             }
@@ -5110,6 +5325,7 @@ mod tests {
                 &resolve_pass_path(root.to_str().expect("utf8")),
                 &settings(true),
                 sg_core::verify::DEFAULT_WORKERS,
+                None,
                 None,
             );
             assert_eq!(baseline_exit, ExitCode::Success);
@@ -5352,6 +5568,7 @@ mod tests {
                 &resolve_pass_path(root.to_str().expect("utf8")),
                 &settings(true),
                 sg_core::verify::DEFAULT_WORKERS,
+                None,
                 None,
             );
 

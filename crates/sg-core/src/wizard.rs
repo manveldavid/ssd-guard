@@ -45,11 +45,11 @@ use rayon::prelude::*;
 
 use crate::contract::{eprint_message, ExitCode};
 use crate::error::SgError;
-use crate::journal::{Journal, ResumePolicy};
 use crate::manifest::{
     open_manifest, read_manifest, Algorithm, ManifestEntry, ManifestHeader, ManifestStatus,
     MANIFEST_DIR_NAME, MANIFEST_FILE_NAME,
 };
+use crate::passes::{self, PassChoice, PassFacts, PassPhase, UnfinishedPass};
 use crate::refresh::{
     refresh_targets, RefreshDeps, RefreshOptions, RefreshOrder, RefreshRun, DEFAULT_BUFFER_MIB,
     DEFAULT_PARALLEL, SECONDS_PER_MONTH,
@@ -807,6 +807,247 @@ fn offer_lines(offer: &Phase2Offer) -> Vec<String> {
 }
 
 // ---------------------------------------------------------------------------
+// Pass continuation (owner feature "Продолжить", 2026-12-06)
+// ---------------------------------------------------------------------------
+
+/// The unfinished-pass data the wizard's continuation prompt shows.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PassOffer {
+    /// Phase of the unfinished pass.
+    pub phase: PassPhase,
+    /// RFC3339 UTC date X of the interrupted pass.
+    pub pass_date: String,
+    /// Catalog files already stamped (read/rewritten) by pass X.
+    pub stamped: u64,
+    /// Catalog size (M).
+    pub total: u64,
+}
+
+/// The three answers of the continuation prompt (owner requirement 4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PassDecision {
+    /// Continue pass X: process only files without a stamp of X, stamping
+    /// with the SAME date X.
+    Continue,
+    /// Start over: a new pass with a new date (the phase's previous records
+    /// are compacted away).
+    Fresh,
+    /// Do nothing (the wizard's «Отмена»).
+    Cancel,
+}
+
+/// The pass date as a human reads it. The store keeps RFC3339 UTC (the
+/// machine form — reports, JSON and the verdict facts keep it too), but a
+/// wizard line «проход от 2026-12-05T23:01:40.039441Z» is machine-speak:
+/// here the date becomes LOCAL wall-clock with a coarse age, so a
+/// half-year-old interrupted pass is recognized as stale at a glance
+/// (owner request of 2026-12-06: «прогон может дойти до половины,
+/// прождать ещё полгода, затем диск будет предлагать его продолжить —
+/// нужно показать пользователю дату неоконченного прогона»).
+fn human_pass_date_with_now(rfc3339: &str, now: jiff::Timestamp) -> String {
+    let Ok(parsed) = rfc3339.parse::<jiff::Timestamp>() else {
+        // Never hide the date behind a formatting failure.
+        return rfc3339.to_owned();
+    };
+    let local = parsed.to_zoned_datetime(jiff::tz::TimeZone::system());
+    const MONTHS: [&str; 12] = [
+        "января",
+        "февраля",
+        "марта",
+        "апреля",
+        "мая",
+        "июня",
+        "июля",
+        "августа",
+        "сентября",
+        "октября",
+        "ноября",
+        "декабря",
+    ];
+    let date = local.date();
+    let time = local.time();
+    // Coarse age in whole seconds (clock skew into the future reads as
+    // fresh — the absolute local date is right there next to it).
+    let age_secs = now.as_second() - parsed.as_second();
+    let age = if age_secs < 3600 {
+        "меньше часа назад".to_owned()
+    } else if age_secs < 86_400 {
+        format!("{} ч. назад", age_secs / 3600)
+    } else {
+        let days = age_secs / 86_400;
+        if days < 60 {
+            format!("{} дн. назад", days)
+        } else if days < 365 {
+            format!("{} мес. назад", days / 30)
+        } else {
+            let years = (days / 365) as u64;
+            let word = if years % 10 == 1 && years % 100 != 11 {
+                "год"
+            } else if matches!(years % 10, 2..=4) && !(11..=14).contains(&(years % 100)) {
+                "года"
+            } else {
+                "лет"
+            };
+            format!("{years} {word} назад")
+        }
+    };
+    format!(
+        "{} {} {}, {:02}:{:02} ({})",
+        date.day(),
+        MONTHS[(date.month() as usize - 1) % 12],
+        date.year(),
+        time.hour(),
+        time.minute(),
+        age
+    )
+}
+
+/// [`human_pass_date_with_now`] against the wall clock.
+fn human_pass_date(rfc3339: &str) -> String {
+    human_pass_date_with_now(rfc3339, jiff::Timestamp::now())
+}
+
+/// Human line announcing a detected unfinished pass (said before the prompt,
+/// so the numbers stay in the scrollback). The date is the pass's own date
+/// in LOCAL human form — a continuation offered half a year later must be
+/// recognizable as stale (owner request of 2026-12-06).
+pub fn unfinished_pass_line(offer: &PassOffer) -> String {
+    format!(
+        "Найден незавершённый проход от {}: обработано {} из {} файлов.",
+        human_pass_date(&offer.pass_date),
+        offer.stamped,
+        offer.total
+    )
+}
+
+/// Joins a verify result with the manifest entries: manifest paths missing
+/// from the pass's per-file list (files skipped because they were already
+/// stamped by the continued pass X) come back synthesized as `Matched` from
+/// their entries — the same stand-in the phase-1 decline path uses. Safety
+/// is unchanged: every file is rechecked (size+mtime) and its content
+/// re-hashed during the rewrite itself (REFRESH.md §2/§7). The stats stay
+/// the pass's own — the join is a target-selection view, not a report.
+pub fn join_verify_with_manifest(verify: &VerifyResult, entries: &[ManifestEntry]) -> VerifyResult {
+    let present: std::collections::HashSet<&str> =
+        verify.files.iter().map(|f| f.rel_path.as_str()).collect();
+    let mut files = verify.files.clone();
+    for entry in entries {
+        if !present.contains(entry.path.as_str()) {
+            files.push(VerifyFileResult {
+                rel_path: entry.path.clone(),
+                category: VerifyCategory::Matched,
+                size: entry.size,
+                hash: Some(entry.hash.clone()),
+            });
+        }
+    }
+    files.sort_unstable_by(|a, b| a.rel_path.cmp(&b.rel_path));
+    VerifyResult {
+        files,
+        stats: verify.stats,
+        warnings: verify.warnings.clone(),
+    }
+}
+
+/// Builds the verify result for the phase-2 pass from the manifest alone —
+/// the phase-1 DECLINE path (owner decision of 2026-12-04) and the
+/// `refresh --continue` CLI form: no fresh phase-1 per-file numbers exist
+/// there, the baseline entries stand in as matched (see
+/// [`join_verify_with_manifest`] for the safety argument).
+pub fn synth_verify_from_entries(entries: &[ManifestEntry]) -> VerifyResult {
+    join_verify_with_manifest(
+        &VerifyResult {
+            files: Vec::new(),
+            stats: VerifyStats::default(),
+            warnings: Vec::new(),
+        },
+        entries,
+    )
+}
+
+/// Phase-2 offer over an explicit pending list (the continuation form: only
+/// the files still missing a stamp of the interrupted pass X).
+pub fn phase2_offer_from_pending(
+    files: u64,
+    bytes_to_write: u64,
+    capacity_bytes: Option<u64>,
+    measured_read_bps: Option<u64>,
+    command: String,
+) -> Phase2Offer {
+    offer_from_totals(
+        files,
+        bytes_to_write,
+        capacity_bytes,
+        measured_read_bps,
+        command,
+    )
+}
+
+/// The continuation-offer volume: files of the joined target view (the
+/// offer's Matched+New scope) WITHOUT a stamp of pass X, and their byte
+/// total from the manifest entries.
+fn pending_offer_totals(
+    joined: &VerifyResult,
+    stamped: &std::collections::HashSet<String>,
+    entries: &[ManifestEntry],
+) -> (u64, u64) {
+    let sizes: HashMap<&str, u64> = entries
+        .iter()
+        .map(|entry| (entry.path.as_str(), entry.size))
+        .collect();
+    let mut files = 0u64;
+    let mut bytes = 0u64;
+    for file in &joined.files {
+        if !matches!(file.category, VerifyCategory::Matched | VerifyCategory::New) {
+            continue;
+        }
+        if stamped.contains(&file.rel_path) {
+            continue;
+        }
+        if let Some(size) = sizes.get(file.rel_path.as_str()) {
+            files += 1;
+            bytes += size;
+        }
+    }
+    (files, bytes)
+}
+
+/// Detects an unfinished verify pass for the wizard's phase-1 offer: reads
+/// the manifest (the catalog) and consults the pass store. A missing or
+/// foreign manifest has no catalog → `Ok(None)`; an unreadable one is a real
+/// error (the verify pass would fail on it anyway).
+fn detect_verify_pass(
+    deps: &WizardDeps<'_>,
+    ctx: &UiCtx,
+    root: &Path,
+) -> Result<Option<UnfinishedPass>, SgError> {
+    let manifest_path = ctx
+        .manifest
+        .clone()
+        .unwrap_or_else(|| default_manifest_path(root));
+    let identity = deps
+        .probe
+        .volume_identity(&VolumePath::new(root.to_string_lossy().into_owned()))?;
+    match open_manifest(&manifest_path, &identity)? {
+        ManifestStatus::Valid { entries, .. } => {
+            let catalog: Vec<String> = entries.iter().map(|e| e.path.clone()).collect();
+            passes::detect_unfinished(root, PassPhase::Verify, &catalog)
+        }
+        _ => Ok(None),
+    }
+}
+
+/// Latest refresh-pass coverage in the store against the catalog — the
+/// verdict's rewrite-coverage fact when phase 2 did not run this session.
+fn latest_refresh_facts(root: &Path, entries: &[ManifestEntry]) -> Option<PassFacts> {
+    let catalog: Vec<String> = entries.iter().map(|e| e.path.clone()).collect();
+    match passes::latest_pass(root, PassPhase::Refresh) {
+        Ok(Some(state)) => Some(passes::pass_facts(&state, &catalog)),
+        _ => None,
+    }
+}
+
+// ---------------------------------------------------------------------------
 // UI trait and context
 // ---------------------------------------------------------------------------
 
@@ -828,9 +1069,12 @@ pub trait WizardUi: Sync {
     /// printed, the scenario continues to the report.
     fn confirm_phase2(&self, offer: &Phase2Offer) -> Result<bool, SgError>;
 
-    /// Asks what to do with an interrupted run's journal (resume / fresh /
-    /// cancel). `Ok(None)` = the user chose to cancel (exit 6).
-    fn choose_resume(&self) -> Result<Option<ResumePolicy>, SgError>;
+    /// Asks what to do with an unfinished pass found BEFORE the standard
+    /// phase question (owner requirement 4): continue it / start over /
+    /// cancel. The item texts and the safe default are the implementation's
+    /// business — the write phase must default to [`PassDecision::Cancel`]
+    /// (D1: a typed-ahead Enter must never start a write).
+    fn choose_pass(&self, offer: &PassOffer) -> Result<PassDecision, SgError>;
 
     /// Prints one plain line of the scenario (facts, verdict, report path).
     fn say(&self, line: &str);
@@ -1268,6 +1512,45 @@ fn run_session(deps: &WizardDeps<'_>, ctx: &UiCtx, ui: &dyn WizardUi) -> ExitCod
     let sample = sample_read_speed(&root, deps.file_ext).ok().flatten();
     let estimate = phase1_estimate(choice, used, sample);
     ui.say(&estimate_line(&estimate));
+
+    // Pass continuation (owner requirement 4): an unfinished verify pass is
+    // offered BEFORE the standard phase question. Reading the catalog takes
+    // seconds on a real archive (572k manifest lines over USB) — say why the
+    // wizard went quiet first (the typed-ahead lesson of 2026-12-04).
+    ui.say("Читаю базу контрольных сумм...");
+    let verify_pass_choice: PassChoice = match detect_verify_pass(deps, ctx, &root) {
+        Ok(Some(found)) => {
+            let offer = PassOffer {
+                phase: found.phase,
+                pass_date: found.pass.clone(),
+                stamped: found.stamped,
+                total: found.total,
+            };
+            ui.say(&unfinished_pass_line(&offer));
+            match ui.choose_pass(&offer) {
+                Ok(PassDecision::Continue) => PassChoice::Continue(found.pass),
+                Ok(PassDecision::Fresh) => PassChoice::Fresh,
+                Ok(PassDecision::Cancel) => {
+                    ui.say("Прервано: незавершённый проход не продолжен.");
+                    return ExitCode::UserCancelled;
+                }
+                Err(err) => {
+                    ui.say(&prompt_abort_line(&err));
+                    return err.exit_code();
+                }
+            }
+        }
+        // Nothing to continue: a fresh pass with a new date.
+        Ok(None) => PassChoice::Fresh,
+        Err(err) => {
+            // An unreadable manifest fails the verify pass anyway — fail here
+            // with the same message instead of asking a question whose "yes"
+            // cannot succeed.
+            ui.say(&format!("Не удалось прочитать манифест: {err}"));
+            return err.exit_code();
+        }
+    };
+
     match ui.confirm_start(&estimate) {
         Ok(true) => {}
         // Declining phase 1 is not the end (owner decision of 2026-12-04):
@@ -1323,6 +1606,7 @@ fn run_session(deps: &WizardDeps<'_>, ctx: &UiCtx, ui: &dyn WizardUi) -> ExitCod
     let verify_cb = |progress: VerifyProgress| ui.verify_progress(progress);
     let mut options = VerifyOptions::new(deps.file_ext, deps.probe);
     options.on_progress = Some(&verify_cb);
+    options.pass = Some(verify_pass_choice);
     let verify_run = match run_verify(&root, &manifest_path, options) {
         Ok(run) => run,
         Err(err) => {
@@ -1352,85 +1636,166 @@ fn run_session(deps: &WizardDeps<'_>, ctx: &UiCtx, ui: &dyn WizardUi) -> ExitCod
         verify: Some(verify_run.result.clone()),
         last_refresh_months_ago: facts.last_refresh_months_ago,
         files_in_baseline: facts.files_in_baseline,
+        verify_pass: verify_run.pass.clone(),
+        refresh_pass: latest_refresh_facts(&root, &facts.entries),
         root: Some(root.to_string_lossy().into_owned()),
         thresholds: ctx.thresholds,
     };
     let verdict = evaluate(&input);
-    for line in render_verdict(
+    let mut verdict_lines = render_verdict(
         &verdict,
         smart.as_ref(),
         &verify_run,
         facts.last_refresh_months_ago,
         &target,
         ctx,
-    ) {
-        ui.say(&line);
+    );
+    // Pass coverage lines (owner requirement 5): the owner sees the read
+    // coverage of the pass that just ran (the date in LOCAL human form —
+    // see human_pass_date_with_now).
+    if let Some(pass) = &verify_run.pass {
+        verdict_lines.push(format!(
+            "- Проверка чтением: проход от {}, обработано {} из {} файлов.",
+            human_pass_date(&pass.date),
+            pass.stamped,
+            pass.total
+        ));
+    }
+    for line in &verdict_lines {
+        ui.say(line);
     }
 
     // 5) Phase 2 — offered ONLY when the verdict recommends a refresh
     // (UX.md: "[y/N] с дефолтом N"; a decline prints the standalone command).
+    // An unfinished refresh pass inserts the continuation question BEFORE
+    // the standard offer (owner requirement 4); choosing continue/fresh IS
+    // the explicit write consent (D1) — both options say «запись!», and the
+    // prompt's default is «Отмена», so a typed-ahead Enter never starts a
+    // write.
     let mut refresh_run: Option<RefreshRun> = None;
     if verdict.recommendation.action == VerdictAction::Refresh {
-        // One offer for every refresh verdict (baseline and rule 4 alike):
-        // `--all`, the per-volume rewrite schedule (owner decision of
-        // 2026-12-04 — the per-file age filter is gone together with the
-        // mtime age).
+        let entry_paths: Vec<String> = facts.entries.iter().map(|e| e.path.clone()).collect();
+        // The joined view (fresh results + manifest stand-ins for files the
+        // continued pass already stamped) is the phase-2 target source; for
+        // a complete verify it is the identity transform.
+        let joined = join_verify_with_manifest(&verify_run.result, &facts.entries);
         let capacity = smart
             .as_ref()
             .and_then(|report| report.capacity_bytes)
             .or(choice.info.size_bytes);
-        let command = verdict
-            .recommendation
-            .command
-            .clone()
-            .unwrap_or_else(|| format!("ssd-guard refresh {} --all", root.to_string_lossy()));
-        let offer = phase2_offer(
-            &verify_run,
-            &facts.entries,
-            capacity,
-            verify_measured_bps(&verify_run),
-            command,
-        );
-        if offer.files == 0 {
-            // Defensive: a refresh verdict implies verified manifest-backed
-            // files, but a race with an external change must not start an
-            // empty pass.
-            ui.say("Перезаписывать нечего - действия не требуются.");
-        } else {
-            for line in offer_lines(&offer) {
-                ui.say(&line);
+        let measured = verify_measured_bps(&verify_run);
+        let unfinished = match passes::detect_unfinished(&root, PassPhase::Refresh, &entry_paths) {
+            Ok(found) => found,
+            Err(err) => {
+                ui.say(&format!("Не удалось прочитать журнал проходов: {err}"));
+                return err.exit_code();
             }
-            match ui.confirm_phase2(&offer) {
-                Ok(true) => {
-                    match phase2_run(
-                        deps,
-                        ui,
-                        &root,
-                        &verify_run.result,
-                        verify_run.foreign,
-                        &facts,
-                        Phase2Plan {
-                            manifest_path: Some(manifest_path.clone()),
-                        },
-                    ) {
-                        Ok(run) => {
-                            say_refresh_summary(ui, &run, root.to_string_lossy().as_ref());
-                            refresh_run = Some(run);
-                        }
-                        Err(err) => {
-                            ui.say(&format!("Перезапись не удалась: {err}"));
-                            return err.exit_code();
-                        }
+        };
+        let run_plan = if let Some(found) = unfinished {
+            // The offer volume is the REMAINING work: files without a stamp
+            // of the interrupted pass X.
+            let stamped =
+                passes::stamped_paths(&root, PassPhase::Refresh, &found.pass).unwrap_or_default();
+            let (files, bytes) = pending_offer_totals(&joined, &stamped, &facts.entries);
+            if files == 0 {
+                ui.say("Перезаписывать нечего - действия не требуются.");
+                None
+            } else {
+                let command = format!("ssd-guard refresh {} --continue", root.to_string_lossy());
+                let offer = phase2_offer_from_pending(files, bytes, capacity, measured, command);
+                for line in offer_lines(&offer) {
+                    ui.say(&line);
+                }
+                let pass_offer = PassOffer {
+                    phase: found.phase,
+                    pass_date: found.pass.clone(),
+                    stamped: found.stamped,
+                    total: found.total,
+                };
+                ui.say(&unfinished_pass_line(&pass_offer));
+                match ui.choose_pass(&pass_offer) {
+                    Ok(PassDecision::Continue) => Some(PassChoice::Continue(found.pass)),
+                    Ok(PassDecision::Fresh) => Some(PassChoice::Fresh),
+                    Ok(PassDecision::Cancel) => {
+                        ui.say("Хорошо, ничего не записываем. Продолжить позже можно командой:");
+                        ui.say(&format!(
+                            "  ssd-guard refresh {} --continue",
+                            root.to_string_lossy()
+                        ));
+                        None
+                    }
+                    Err(err) => {
+                        ui.say(&prompt_abort_line(&err));
+                        return err.exit_code();
                     }
                 }
-                Ok(false) => {
-                    ui.say(
-                        "Хорошо, ничего не записываем. Можно запустить позже отдельной командой:",
-                    );
-                    ui.say(&format!("  {}", offer.command));
+            }
+        } else {
+            // One offer for every refresh verdict (baseline and rule 4
+            // alike): `--all`, the per-volume rewrite schedule (owner
+            // decision of 2026-12-04 — the per-file age filter is gone
+            // together with the mtime age).
+            let command =
+                verdict.recommendation.command.clone().unwrap_or_else(|| {
+                    format!("ssd-guard refresh {} --all", root.to_string_lossy())
+                });
+            let offer = phase2_offer(&verify_run, &facts.entries, capacity, measured, command);
+            if offer.files == 0 {
+                // Defensive: a refresh verdict implies verified manifest-backed
+                // files, but a race with an external change must not start an
+                // empty pass.
+                ui.say("Перезаписывать нечего - действия не требуются.");
+                None
+            } else {
+                for line in offer_lines(&offer) {
+                    ui.say(&line);
+                }
+                match ui.confirm_phase2(&offer) {
+                    Ok(true) => Some(PassChoice::Fresh),
+                    Ok(false) => {
+                        ui.say(
+                            "Хорошо, ничего не записываем. Можно запустить позже отдельной командой:",
+                        );
+                        ui.say(&format!("  {}", offer.command));
+                        None
+                    }
+                    Err(err) => {
+                        ui.say(&prompt_abort_line(&err));
+                        return err.exit_code();
+                    }
+                }
+            }
+        };
+        if let Some(pass) = run_plan {
+            match phase2_run(
+                deps,
+                ui,
+                &root,
+                &joined,
+                verify_run.foreign,
+                &facts,
+                Phase2Plan {
+                    manifest_path: Some(manifest_path.clone()),
+                    pass,
+                },
+            ) {
+                Ok(run) => {
+                    say_refresh_summary(ui, &run, root.to_string_lossy().as_ref());
+                    // Rewrite coverage (owner requirement 5): the pass date
+                    // and how much of the catalog it covered (LOCAL human
+                    // date — see human_pass_date_with_now).
+                    if let Some(pass_facts) = &run.pass {
+                        ui.say(&format!(
+                            "- Перезапись: проход от {}, обработано {} из {} файлов.",
+                            human_pass_date(&pass_facts.date),
+                            pass_facts.stamped,
+                            pass_facts.total
+                        ));
+                    }
+                    refresh_run = Some(run);
                 }
                 Err(err) => {
-                    ui.say(&prompt_abort_line(&err));
+                    ui.say(&format!("Перезапись не удалась: {err}"));
                     return err.exit_code();
                 }
             }
@@ -1543,6 +1908,10 @@ fn offer_phase2_after_decline(
     // 3) The offer from manifest totals (no fresh verify numbers exist —
     // see the fn doc). The speed calibration ran BEFORE the phase-1
     // confirm, so the duration rests on the measured speed when available.
+    // An unfinished refresh pass inserts the continuation question BEFORE
+    // the standard offer (owner requirement 4); choosing continue/fresh IS
+    // the explicit write consent (D1) — both options say «запись!», the
+    // prompt's default is «Отмена».
     let now_ns = now_unix_nanos();
     let files_in_baseline = entries.len() as u64;
     let facts = ManifestFacts {
@@ -1555,110 +1924,159 @@ fn offer_phase2_after_decline(
         .as_ref()
         .and_then(|report| report.capacity_bytes)
         .or(choice.info.size_bytes);
-    let command = format!("ssd-guard refresh {} --all", root.to_string_lossy());
-    let offer = phase2_offer_from_entries(&facts.entries, capacity, sample, command);
-    for line in offer_lines(&offer) {
-        ui.say(&line);
-    }
     // The pass joins against a verify result (refresh_targets selects the
     // `Matched` files); on the decline path the baseline entries ARE the
     // last known state, so they stand in as matched. This cannot cause a
     // wrong write: every file is rechecked (size+mtime) and its content
     // re-hashed before anything is written — drift becomes a Recheck skip,
     // corruption a Corrupted skip (D5, REFRESH.md §2/§7).
-    let verify_result = VerifyResult {
-        files: facts
-            .entries
-            .iter()
-            .map(|entry| VerifyFileResult {
-                rel_path: entry.path.clone(),
-                category: VerifyCategory::Matched,
-                size: entry.size,
-                hash: Some(entry.hash.clone()),
-            })
-            .collect(),
-        stats: VerifyStats::default(),
-        warnings: Vec::new(),
+    let verify_result = synth_verify_from_entries(&facts.entries);
+    let entry_paths: Vec<String> = facts.entries.iter().map(|e| e.path.clone()).collect();
+    let unfinished = match passes::detect_unfinished(root, PassPhase::Refresh, &entry_paths) {
+        Ok(found) => found,
+        Err(err) => {
+            ui.say(&format!("Не удалось прочитать журнал проходов: {err}"));
+            return err.exit_code();
+        }
     };
-    match ui.confirm_phase2(&offer) {
-        Ok(true) => {
-            match phase2_run(
-                deps,
-                ui,
-                root,
-                &verify_result,
-                false,
-                &facts,
-                Phase2Plan {
-                    manifest_path: Some(manifest_path.clone()),
-                },
-            ) {
-                Ok(run) => {
-                    say_refresh_summary(ui, &run, root.to_string_lossy().as_ref());
-                    // A session report without a verify section (nothing was
-                    // verified this session); the hashes sidecar is a
-                    // verify-pass artifact and stays absent here.
-                    let mut data = ReportData::new(jiff::Timestamp::now().to_string());
-                    data.meta.identity = Some(identity);
-                    if let Some(report) = smart.as_ref() {
-                        data.smart = Some(
-                            serde_json::to_value(report)
-                                .expect("SmartReport serialization is infallible"),
-                        );
-                    }
-                    data.refresh = Some(
-                        serde_json::to_value(&run).expect("RefreshRun serialization is infallible"),
-                    );
-                    data.wear = ReportWear {
-                        bytes_written_pass: run.wear.bytes_written,
-                    };
-                    let now = jiff::Timestamp::now().to_zoned_datetime(jiff::tz::TimeZone::UTC);
-                    match write_reports(
-                        &ctx.report_dir,
-                        &mut data,
-                        root.to_string_lossy().as_ref(),
-                        now,
-                    ) {
-                        Ok((txt_path, _json, _hashes)) => {
-                            ui.say(&format!("Отчёт: {} (+ .json)", txt_path.display()));
-                        }
-                        Err(err) => {
-                            ui.say(&format!("Не удалось записать отчёт: {err}"));
-                            return err.exit_code();
-                        }
-                    }
-                    ExitCode::Success
+    let pass_choice: Option<PassChoice> = if let Some(found) = unfinished {
+        // The offer volume is the REMAINING work: files without a stamp of
+        // the interrupted pass X.
+        let stamped =
+            passes::stamped_paths(root, PassPhase::Refresh, &found.pass).unwrap_or_default();
+        let (files, bytes) = pending_offer_totals(&verify_result, &stamped, &facts.entries);
+        if files == 0 {
+            ui.say("Перезаписывать нечего - действия не требуются.");
+            None
+        } else {
+            let command = format!("ssd-guard refresh {} --continue", root.to_string_lossy());
+            let offer = phase2_offer_from_pending(files, bytes, capacity, sample, command);
+            for line in offer_lines(&offer) {
+                ui.say(&line);
+            }
+            let pass_offer = PassOffer {
+                phase: found.phase,
+                pass_date: found.pass.clone(),
+                stamped: found.stamped,
+                total: found.total,
+            };
+            ui.say(&unfinished_pass_line(&pass_offer));
+            match ui.choose_pass(&pass_offer) {
+                Ok(PassDecision::Continue) => Some(PassChoice::Continue(found.pass)),
+                Ok(PassDecision::Fresh) => Some(PassChoice::Fresh),
+                Ok(PassDecision::Cancel) => {
+                    ui.say("Хорошо, ничего не записываем. Продолжить позже можно командой:");
+                    ui.say(&format!(
+                        "  ssd-guard refresh {} --continue",
+                        root.to_string_lossy()
+                    ));
+                    None
                 }
                 Err(err) => {
-                    ui.say(&format!("Перезапись не удалась: {err}"));
-                    err.exit_code()
+                    ui.say(&prompt_abort_line(&err));
+                    return err.exit_code();
                 }
             }
         }
-        Ok(false) => {
-            ui.say("Хорошо, ничего не записываем. Можно запустить позже отдельной командой:");
-            ui.say(&format!("  {}", offer.command));
+    } else {
+        let command = format!("ssd-guard refresh {} --all", root.to_string_lossy());
+        let offer = phase2_offer_from_entries(&facts.entries, capacity, sample, command);
+        for line in offer_lines(&offer) {
+            ui.say(&line);
+        }
+        match ui.confirm_phase2(&offer) {
+            Ok(true) => Some(PassChoice::Fresh),
+            Ok(false) => {
+                ui.say("Хорошо, ничего не записываем. Можно запустить позже отдельной командой:");
+                ui.say(&format!("  {}", offer.command));
+                None
+            }
+            Err(err) => {
+                ui.say(&prompt_abort_line(&err));
+                return err.exit_code();
+            }
+        }
+    };
+    let Some(pass) = pass_choice else {
+        return ExitCode::Success;
+    };
+    match phase2_run(
+        deps,
+        ui,
+        root,
+        &verify_result,
+        false,
+        &facts,
+        Phase2Plan {
+            manifest_path: Some(manifest_path.clone()),
+            pass,
+        },
+    ) {
+        Ok(run) => {
+            say_refresh_summary(ui, &run, root.to_string_lossy().as_ref());
+            // Rewrite coverage (owner requirement 5) — LOCAL human date.
+            if let Some(pass_facts) = &run.pass {
+                ui.say(&format!(
+                    "- Перезапись: проход от {}, обработано {} из {} файлов.",
+                    human_pass_date(&pass_facts.date),
+                    pass_facts.stamped,
+                    pass_facts.total
+                ));
+            }
+            // A session report without a verify section (nothing was
+            // verified this session); the hashes sidecar is a verify-pass
+            // artifact and stays absent here.
+            let mut data = ReportData::new(jiff::Timestamp::now().to_string());
+            data.meta.identity = Some(identity);
+            if let Some(report) = smart.as_ref() {
+                data.smart = Some(
+                    serde_json::to_value(report).expect("SmartReport serialization is infallible"),
+                );
+            }
+            data.refresh =
+                Some(serde_json::to_value(&run).expect("RefreshRun serialization is infallible"));
+            data.wear = ReportWear {
+                bytes_written_pass: run.wear.bytes_written,
+            };
+            let now = jiff::Timestamp::now().to_zoned_datetime(jiff::tz::TimeZone::UTC);
+            match write_reports(
+                &ctx.report_dir,
+                &mut data,
+                root.to_string_lossy().as_ref(),
+                now,
+            ) {
+                Ok((txt_path, _json, _hashes)) => {
+                    ui.say(&format!("Отчёт: {} (+ .json)", txt_path.display()));
+                }
+                Err(err) => {
+                    ui.say(&format!("Не удалось записать отчёт: {err}"));
+                    return err.exit_code();
+                }
+            }
             ExitCode::Success
         }
         Err(err) => {
-            ui.say(&prompt_abort_line(&err));
+            ui.say(&format!("Перезапись не удалась: {err}"));
             err.exit_code()
         }
     }
 }
 
 /// What the phase-2 pass needs beyond the deps: the manifest path to stamp
-/// (`None` for a foreign manifest). The selection scope is always `--all` —
-/// the per-volume rewrite schedule (owner decision of 2026-12-04).
+/// (`None` for a foreign manifest) and the pass-store choice (the
+/// continuation question was already answered at the offer point). The
+/// selection scope is always `--all` — the per-volume rewrite schedule
+/// (owner decision of 2026-12-04).
 struct Phase2Plan {
     manifest_path: Option<PathBuf>,
+    pass: PassChoice,
 }
 
 /// Phase-2 execution (the SAME core pass the `refresh` subcommand runs,
-/// D8): asks the resume question when an interrupted run left a journal
-/// (an explicitly allowed wizard interaction), then `refresh_targets` with
-/// the wizard defaults (REFRESH.md §10: `--all` per the owner decision of
-/// 2026-12-04, parallel 2, buffer 4 MiB, oldest-first, no force).
+/// D8): `refresh_targets` with the wizard defaults (REFRESH.md §10: `--all`
+/// per the owner decision of 2026-12-04, parallel 2, buffer 4 MiB,
+/// oldest-first, no force) and the pass choice the user made at the offer
+/// point — continue the interrupted pass X, or start a new one.
 #[allow(clippy::too_many_arguments)]
 fn phase2_run(
     deps: &WizardDeps<'_>,
@@ -1669,15 +2087,6 @@ fn phase2_run(
     facts: &ManifestFacts,
     plan: Phase2Plan,
 ) -> Result<RefreshRun, SgError> {
-    let resume = if Journal::exists(root) {
-        match ui.choose_resume() {
-            Ok(Some(policy)) => Some(policy),
-            Ok(None) => return Err(SgError::UserCancelled),
-            Err(err) => return Err(err),
-        }
-    } else {
-        None
-    };
     let refresh_deps = RefreshDeps {
         file_ext: deps.file_ext,
         root: root.to_path_buf(),
@@ -1698,7 +2107,7 @@ fn phase2_run(
         order: RefreshOrder::default(),
         force: false,
         max_writes: None,
-        resume,
+        pass: Some(plan.pass),
     };
     let refresh_cb = |progress: crate::refresh::RefreshProgress| ui.refresh_progress(progress);
     refresh_targets(verify_result, &refresh_deps, options, Some(&refresh_cb))
@@ -1724,14 +2133,19 @@ fn say_refresh_summary(ui: &dyn WizardUi, run: &RefreshRun, root: &str) {
         })
         .count();
     if run.journal_used_resume {
-        ui.say("Продолжен прерванный проход (по журналу).");
+        let date = run
+            .pass
+            .as_ref()
+            .map(|facts| human_pass_date(&facts.date))
+            .unwrap_or_default();
+        ui.say(&format!("Продолжен проход от {date}."));
     }
     if run.stopped_by_wear_guard {
         ui.say(&format!(
             "Перезапись остановлена по пределу записи: обработано {attempted} из {total} файлов. \
              Продолжить позже можно командой:"
         ));
-        ui.say(&format!("  ssd-guard refresh {root} --resume"));
+        ui.say(&format!("  ssd-guard refresh {root} --continue"));
         return;
     }
     ui.say(&format!(
@@ -2230,23 +2644,41 @@ impl WizardUi for InteractiveUi {
         confirm_bool("Запустить перезапись сейчас?", false)
     }
 
-    fn choose_resume(&self) -> Result<Option<ResumePolicy>, SgError> {
-        let items = [
-            "Продолжить прерванный проход (resume)",
-            "Начать заново (свежий журнал)",
-            "Отмена",
-        ];
+    fn choose_pass(&self, offer: &PassOffer) -> Result<PassDecision, SgError> {
+        // The announce line (numbers included) was already said by the
+        // orchestration; the prompt carries the decision. Phase 1 is
+        // read-only — continuing is the expected answer; phase 2 WRITES —
+        // the default must never be a write (D1; the typed-ahead-Enter
+        // lesson of 2026-12-04).
+        let (items, default) = match offer.phase {
+            PassPhase::Verify => (
+                [
+                    "Продолжить проверку (дочитать файлы без штампа)",
+                    "Начать проверку заново",
+                    "Отмена",
+                ],
+                0,
+            ),
+            PassPhase::Refresh => (
+                [
+                    "Продолжить перезапись с места прерывания (запись!)",
+                    "Начать перезапись заново (запись!)",
+                    "Отмена",
+                ],
+                2,
+            ),
+        };
         let picked = Select::with_theme(&ascii_theme())
-            .with_prompt("Найден журнал прерванного refresh-прохода. Что делаем?")
+            .with_prompt("Что делаем с незавершённым проходом?")
             .items(&items)
-            .default(0)
+            .default(default)
             .interact_opt()
             .map_err(|_| SgError::UserCancelled)?;
         match picked {
-            Some(0) => Ok(Some(ResumePolicy::Resume)),
-            Some(1) => Ok(Some(ResumePolicy::Fresh)),
-            // "Отмена" picked or Esc: cancel (exit 6).
-            _ => Ok(None),
+            Some(0) => Ok(PassDecision::Continue),
+            Some(1) => Ok(PassDecision::Fresh),
+            // "Отмена" picked or Esc: cancel.
+            _ => Ok(PassDecision::Cancel),
         }
     }
 
@@ -2336,7 +2768,7 @@ mod tests {
         Select(Vec<String>),
         ConfirmStart(Phase1Estimate),
         ConfirmPhase2(Phase2Offer),
-        ChooseResume,
+        ChoosePass(PassOffer),
         /// Hash-phase progress tick (payload: bytes read).
         VerifyTick(u64),
         /// Scan-phase progress tick (payload: files found so far) — the
@@ -2346,16 +2778,17 @@ mod tests {
         WaitEnter,
     }
 
-    /// Programmed answer of the resume prompt.
+    /// Programmed answer of the pass-continuation prompt.
     #[derive(Debug, Clone, Copy, PartialEq)]
-    enum ResumeAnswer {
-        Resume,
+    enum PassAnswer {
+        Continue,
         Fresh,
         Cancel,
     }
 
     /// Test double of [`WizardUi`]: records every call, answers from
-    /// configured fields (safe defaults: no phase 2, cancel resume).
+    /// configured fields (safe defaults: no phase 2, cancel the pass
+    /// prompt).
     struct MockUi {
         events: Mutex<Vec<MockEvent>>,
         pick: usize,
@@ -2364,7 +2797,7 @@ mod tests {
         /// True → `confirm_phase2` answers Err(UserCancelled) instead of a
         /// bool: the prompt-cancel path (Esc / unreadable input).
         phase2_fail: bool,
-        resume: ResumeAnswer,
+        pass: PassAnswer,
         /// Optional hook fired when the disk selection is asked (before the
         /// selection is recorded or answered): lets a test observe the world
         /// at the exact moment the disk list is on screen.
@@ -2379,7 +2812,7 @@ mod tests {
                 start: true,
                 phase2: false,
                 phase2_fail: false,
-                resume: ResumeAnswer::Cancel,
+                pass: PassAnswer::Cancel,
                 on_select: None,
             }
         }
@@ -2404,8 +2837,8 @@ mod tests {
             self
         }
 
-        fn with_resume(mut self, answer: ResumeAnswer) -> Self {
-            self.resume = answer;
+        fn with_pass(mut self, answer: PassAnswer) -> Self {
+            self.pass = answer;
             self
         }
 
@@ -2466,15 +2899,15 @@ mod tests {
             Ok(self.phase2)
         }
 
-        fn choose_resume(&self) -> Result<Option<ResumePolicy>, SgError> {
+        fn choose_pass(&self, offer: &PassOffer) -> Result<PassDecision, SgError> {
             self.events
                 .lock()
                 .expect("mock journal")
-                .push(MockEvent::ChooseResume);
-            Ok(match self.resume {
-                ResumeAnswer::Resume => Some(ResumePolicy::Resume),
-                ResumeAnswer::Fresh => Some(ResumePolicy::Fresh),
-                ResumeAnswer::Cancel => None,
+                .push(MockEvent::ChoosePass(offer.clone()));
+            Ok(match self.pass {
+                PassAnswer::Continue => PassDecision::Continue,
+                PassAnswer::Fresh => PassDecision::Fresh,
+                PassAnswer::Cancel => PassDecision::Cancel,
             })
         }
 
@@ -2860,6 +3293,49 @@ mod tests {
     }
 
     #[test]
+    fn human_pass_date_is_local_human_with_age() {
+        // Owner request of 2026-12-06: an interrupted pass offered half a
+        // year later must be recognizable as stale at a glance — the raw
+        // RFC3339 UTC (the store's form) says nothing to a human. The
+        // assertions avoid the local HOUR and the local DAY (timezones)
+        // and pin only what any timezone must produce.
+        let now = "2026-12-06T00:00:00Z".parse::<jiff::Timestamp>().unwrap();
+
+        // Half a year old: the month name (December UTC ± 14h never leaves
+        // 2026 for a June instant), the year, a month-scale age and NO raw
+        // machine form.
+        let stale = human_pass_date_with_now("2026-06-01T10:00:00Z", now);
+        assert!(stale.contains("2026"), "was: {stale}");
+        assert!(stale.contains("мес. назад"), "was: {stale}");
+        assert!(!stale.contains("T10:00"), "raw RFC3339 leaked: {stale}");
+        assert!(!stale.contains('Z'), "raw RFC3339 leaked: {stale}");
+
+        // Just now: minutes-fresh stamp reads as fresh.
+        let fresh = human_pass_date_with_now("2026-12-05T23:30:00Z", now);
+        assert!(fresh.contains("меньше часа назад"), "was: {fresh}");
+
+        // Days scale (just under the month bucket).
+        let days = human_pass_date_with_now("2026-10-20T00:00:00Z", now);
+        assert!(days.contains("дн. назад"), "was: {days}");
+
+        // Years scale (Russian plurals).
+        assert!(
+            human_pass_date_with_now("2020-06-01T00:00:00Z", now).contains(" лет назад"),
+            "was: {}",
+            human_pass_date_with_now("2020-06-01T00:00:00Z", now)
+        );
+        assert!(
+            human_pass_date_with_now("2024-06-01T00:00:00Z", now).contains(" года назад")
+                || human_pass_date_with_now("2024-06-01T00:00:00Z", now).contains(" год назад"),
+            "was: {}",
+            human_pass_date_with_now("2024-06-01T00:00:00Z", now)
+        );
+
+        // Unparsable input falls back to itself (never hides the date).
+        assert_eq!(human_pass_date_with_now("garbage", now), "garbage");
+    }
+
+    #[test]
     fn system_drive_from_env_values() {
         assert_eq!(
             system_drive_from_env_value(Some(r"C:\WINDOWS")),
@@ -3178,6 +3654,7 @@ mod tests {
                 stats: crate::verify::VerifyStats::default(),
                 warnings: Vec::new(),
             },
+            pass: None,
         };
         let now = now_unix_nanos();
         let entries = vec![
@@ -3252,6 +3729,7 @@ mod tests {
                     stats: crate::verify::VerifyStats::default(),
                     warnings: Vec::new(),
                 },
+                pass: None,
             },
             &[],
             None,
@@ -3293,6 +3771,7 @@ mod tests {
                 stats,
                 warnings: Vec::new(),
             },
+            pass: None,
         };
         assert_eq!(
             verify_measured_bps(&run(stats(200_000_000, 10.0))),
@@ -3504,6 +3983,7 @@ mod tests {
             stopped_by_wear_guard: stopped,
             processed_of_total: (0, 0),
             journal_used_resume: false,
+            pass: None,
         };
         assert_eq!(session_exit(&verify(0), None, None), ExitCode::Success);
         assert_eq!(
@@ -4064,7 +4544,10 @@ mod tests {
         let (header, _) =
             crate::manifest::read_manifest(&manifest_file(dir.path())).expect("manifest");
         assert_eq!(header.last_refreshed, None, "nothing was refreshed");
-        assert!(!Journal::exists(dir.path()));
+        assert!(
+            crate::passes::store_exists(dir.path()),
+            "the pass store keeps the verify coverage"
+        );
     }
 
     /// No rewrite on record → the offer covers EVERYTHING (owner decision
@@ -4151,7 +4634,8 @@ mod tests {
     }
 
     /// Accepting phase 2 runs the SAME core refresh pass: files refreshed,
-    /// manifest stamped, journal removed, progress relayed.
+    /// manifest stamped, progress relayed. No unfinished pass → no
+    /// continuation question.
     #[test]
     fn refresh_accept_runs_core_pass() {
         let dir = TempDir::new().expect("tempdir");
@@ -4171,9 +4655,9 @@ mod tests {
         let code = run(&deps(&probe, &ext), &ctx(out.path(), None), &ui, true);
         assert_eq!(code, ExitCode::Success, "says: {:?}", ui.says());
         assert_eq!(
-            ui.count(|e| matches!(e, MockEvent::ChooseResume)),
+            ui.count(|e| matches!(e, MockEvent::ChoosePass(_))),
             0,
-            "no journal → no resume question"
+            "no unfinished pass → no continuation question"
         );
         assert!(ui.said("Перезапись завершена"), "{:?}", ui.says());
         assert!(
@@ -4184,7 +4668,10 @@ mod tests {
             crate::manifest::read_manifest(&manifest_file(dir.path())).expect("manifest");
         assert!(header.last_refreshed.is_some(), "stamped on success");
         assert_eq!(entries.len(), 2);
-        assert!(!Journal::exists(dir.path()), "journal removed on success");
+        assert!(
+            crate::passes::store_exists(dir.path()),
+            "the coverage record stays"
+        );
         // The offer numbers come from the manifest join: both files are
         // 14 months old → 2048 + 1024 bytes, one full write pass.
         let offers: Vec<Phase2Offer> = ui
@@ -4200,10 +4687,31 @@ mod tests {
         assert_eq!(offers[0].bytes_to_write, 2048 + 1024);
     }
 
-    /// An interrupted run's journal triggers the permitted resume/fresh/
-    /// cancel question; Resume continues the pass.
+    /// Seeds an interrupted refresh pass X in the store: `done` stamped for
+    /// `stamped` files, the rest of the catalog unrecorded. Returns the date.
+    fn seed_interrupted_refresh(root: &Path, stamped: &[&str]) -> String {
+        let date = crate::passes::now_stamp();
+        let store = crate::passes::PassStore::open(
+            root,
+            crate::passes::PassPhase::Refresh,
+            &date,
+            crate::passes::PassStart::Fresh,
+        )
+        .expect("seed store");
+        for rel in stamped {
+            store
+                .record(rel, crate::passes::RESULT_DONE)
+                .expect("record stamp");
+        }
+        date
+    }
+
+    /// An unfinished refresh pass (owner requirement 4) is offered BEFORE
+    /// the standard phase-2 prompt; «Продолжить» processes only the files
+    /// without a stamp of pass X, under the SAME date X — the manifest gets
+    /// X as `last_refreshed`.
     #[test]
-    fn existing_journal_prompts_resume() {
+    fn unfinished_refresh_pass_offers_continue() {
         let dir = TempDir::new().expect("tempdir");
         let out = TempDir::new().expect("out");
         let a = write_rel(dir.path(), "a.bin", &[0xA5; 2048]);
@@ -4216,74 +4724,126 @@ mod tests {
         };
         let ext = MockExt::new();
         baseline_verify(dir.path(), &ext, &probe);
-        // An interrupted run left its journal behind.
-        Journal::open(dir.path(), ResumePolicy::Fresh).expect("journal stub");
+        // An interrupted run: a.bin was rewritten, b.bin was not reached.
+        let pass_x = seed_interrupted_refresh(dir.path(), &["a.bin"]);
 
-        let ui = MockUi::new()
-            .with_phase2(true)
-            .with_resume(ResumeAnswer::Resume);
+        let ui = MockUi::new().with_pass(PassAnswer::Continue);
         let code = run(&deps(&probe, &ext), &ctx(out.path(), None), &ui, true);
         assert_eq!(code, ExitCode::Success, "says: {:?}", ui.says());
-        assert_eq!(ui.count(|e| matches!(e, MockEvent::ChooseResume)), 1);
-        assert!(ui.said("Продолжен прерванный проход"), "{:?}", ui.says());
-        assert!(ui.said("Перезапись завершена"));
-        assert!(!Journal::exists(dir.path()), "journal removed on success");
-    }
-
-    /// Cancelling the resume question is exit 6 (prompt cancel).
-    #[test]
-    fn cancelling_resume_is_exit_six() {
-        let dir = TempDir::new().expect("tempdir");
-        let out = TempDir::new().expect("out");
-        let a = write_rel(dir.path(), "a.bin", &[0xA5; 2048]);
-        age_file(&a, 14.0);
-        let probe = MockProbe {
-            devices: vec![archive_device(dir.path())],
-            identity: identity(),
-        };
-        let ext = MockExt::new();
-        baseline_verify(dir.path(), &ext, &probe);
-        Journal::open(dir.path(), ResumePolicy::Fresh).expect("journal stub");
-
-        let ui = MockUi::new()
-            .with_phase2(true)
-            .with_resume(ResumeAnswer::Cancel);
-        let code = run(&deps(&probe, &ext), &ctx(out.path(), None), &ui, true);
-        assert_eq!(code, ExitCode::UserCancelled);
-        assert_eq!(ui.count(|e| matches!(e, MockEvent::ChooseResume)), 1);
-    }
-
-    /// Answering "fresh" to the resume question discards the journal and
-    /// starts over: the pass completes without the resume note.
-    #[test]
-    fn journal_fresh_answer_starts_over() {
-        let dir = TempDir::new().expect("tempdir");
-        let out = TempDir::new().expect("out");
-        let a = write_rel(dir.path(), "a.bin", &[0xA5; 2048]);
-        let b = write_rel(dir.path(), "b.bin", &[0x5A; 1024]);
-        age_file(&a, 14.0);
-        age_file(&b, 14.0);
-        let probe = MockProbe {
-            devices: vec![archive_device(dir.path())],
-            identity: identity(),
-        };
-        let ext = MockExt::new();
-        baseline_verify(dir.path(), &ext, &probe);
-        Journal::open(dir.path(), ResumePolicy::Fresh).expect("journal stub");
-
-        let ui = MockUi::new()
-            .with_phase2(true)
-            .with_resume(ResumeAnswer::Fresh);
-        let code = run(&deps(&probe, &ext), &ctx(out.path(), None), &ui, true);
-        assert_eq!(code, ExitCode::Success, "says: {:?}", ui.says());
-        assert_eq!(ui.count(|e| matches!(e, MockEvent::ChooseResume)), 1);
+        assert_eq!(
+            ui.count(|e| matches!(e, MockEvent::ChoosePass(_))),
+            1,
+            "exactly one continuation question: {:?}",
+            ui.says()
+        );
+        assert_eq!(
+            ui.count(|e| matches!(e, MockEvent::ConfirmPhase2(_))),
+            0,
+            "the continuation prompt replaces the standard phase-2 consent"
+        );
+        assert!(ui.said("Найден незавершённый проход"), "{:?}", ui.says());
+        // The date is HUMAN (local wall-clock + coarse age), not the raw
+        // RFC3339 the store keeps: a pass seeded just now reads as fresh.
         assert!(
-            !ui.said("Продолжен прерванный проход"),
-            "a fresh pass is not a resume: {:?}",
+            ui.says()
+                .iter()
+                .any(|l| l.contains("Найден незавершённый проход от")
+                    && (l.contains("меньше часа назад") || l.contains("ч. назад"))),
+            "the offer line carries a human date: {:?}",
+            ui.says()
+        );
+        assert!(
+            !ui.says()
+                .iter()
+                .any(|l| l.contains("Найден незавершённый проход от") && l.contains("Z:")),
+            "no raw RFC3339 in the wizard line: {:?}",
+            ui.says()
+        );
+        assert!(ui.said("Продолжен проход от"), "{:?}", ui.says());
+        assert!(ui.said("Перезапись завершена"));
+        // The manifest stamp carries the SAME pass date X (owner requirement
+        // 2: one date per pass).
+        let (header, _) =
+            crate::manifest::read_manifest(&manifest_file(dir.path())).expect("manifest");
+        assert_eq!(
+            header.last_refreshed.as_deref(),
+            Some(pass_x.as_str()),
+            "the continued pass stamps its own date X"
+        );
+        // Only b.bin was pending; the store holds both files stamped of X.
+        let state =
+            crate::passes::pass_state(dir.path(), crate::passes::PassPhase::Refresh, &pass_x)
+                .expect("read pass X");
+        assert_eq!(state.results.get("a.bin").map(String::as_str), Some("done"));
+        assert_eq!(state.results.get("b.bin").map(String::as_str), Some("done"));
+    }
+
+    /// Cancelling the continuation question declines the write (the manual
+    /// `--continue` command is printed) and keeps exit 0 — the write never
+    /// happens without an explicit pick (D1).
+    #[test]
+    fn cancelling_pass_choice_declines_with_command() {
+        let dir = TempDir::new().expect("tempdir");
+        let out = TempDir::new().expect("out");
+        let a = write_rel(dir.path(), "a.bin", &[0xA5; 2048]);
+        let b = write_rel(dir.path(), "b.bin", &[0x5A; 1024]);
+        age_file(&a, 14.0);
+        age_file(&b, 14.0);
+        let probe = MockProbe {
+            devices: vec![archive_device(dir.path())],
+            identity: identity(),
+        };
+        let ext = MockExt::new();
+        baseline_verify(dir.path(), &ext, &probe);
+        seed_interrupted_refresh(dir.path(), &["a.bin"]);
+
+        let ui = MockUi::new().with_pass(PassAnswer::Cancel);
+        let code = run(&deps(&probe, &ext), &ctx(out.path(), None), &ui, true);
+        assert_eq!(code, ExitCode::Success, "says: {:?}", ui.says());
+        assert_eq!(ui.count(|e| matches!(e, MockEvent::ChoosePass(_))), 1);
+        assert!(ui.said("ничего не записываем"), "{:?}", ui.says());
+        assert!(ui.said("--continue"), "{:?}", ui.says());
+        let (header, _) =
+            crate::manifest::read_manifest(&manifest_file(dir.path())).expect("manifest");
+        assert_eq!(header.last_refreshed, None, "nothing was rewritten");
+    }
+
+    /// Answering "заново" compacts pass X and starts a new pass with a new
+    /// date: both files are rewritten, the manifest carries the NEW date.
+    #[test]
+    fn pass_fresh_answer_starts_over() {
+        let dir = TempDir::new().expect("tempdir");
+        let out = TempDir::new().expect("out");
+        let a = write_rel(dir.path(), "a.bin", &[0xA5; 2048]);
+        let b = write_rel(dir.path(), "b.bin", &[0x5A; 1024]);
+        age_file(&a, 14.0);
+        age_file(&b, 14.0);
+        let probe = MockProbe {
+            devices: vec![archive_device(dir.path())],
+            identity: identity(),
+        };
+        let ext = MockExt::new();
+        baseline_verify(dir.path(), &ext, &probe);
+        let pass_x = seed_interrupted_refresh(dir.path(), &["a.bin"]);
+
+        let ui = MockUi::new().with_pass(PassAnswer::Fresh);
+        let code = run(&deps(&probe, &ext), &ctx(out.path(), None), &ui, true);
+        assert_eq!(code, ExitCode::Success, "says: {:?}", ui.says());
+        assert_eq!(ui.count(|e| matches!(e, MockEvent::ChoosePass(_))), 1);
+        assert!(
+            !ui.said("Продолжен проход от"),
+            "a fresh pass is not a continuation: {:?}",
             ui.says()
         );
         assert!(ui.said("Перезапись завершена"));
-        assert!(!Journal::exists(dir.path()));
+        let (header, _) =
+            crate::manifest::read_manifest(&manifest_file(dir.path())).expect("manifest");
+        let stamped = header.last_refreshed.expect("stamped on success");
+        assert_ne!(stamped, pass_x, "the new pass runs under a new date");
+        let state =
+            crate::passes::pass_state(dir.path(), crate::passes::PassPhase::Refresh, &stamped)
+                .expect("read the new pass");
+        assert_eq!(state.results.len(), 2, "both files were redone");
     }
 
     /// Corruption found by the wizard's phase 1: verdict critical, exit 2,
@@ -4379,12 +4939,15 @@ mod tests {
                 stats,
                 warnings: Vec::new(),
             },
+            pass: None,
         };
         let input = VerdictInput {
             smart: None,
             verify: Some(verify_run.result.clone()),
             last_refresh_months_ago: None,
             files_in_baseline: Some(10),
+            verify_pass: None,
+            refresh_pass: None,
             root: Some("E:\\".to_owned()),
             thresholds: VerdictThresholds::default(),
         };
