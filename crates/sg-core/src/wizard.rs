@@ -1677,8 +1677,20 @@ fn run_session(deps: &WizardDeps<'_>, ctx: &UiCtx, ui: &dyn WizardUi) -> ExitCod
         let entry_paths: Vec<String> = facts.entries.iter().map(|e| e.path.clone()).collect();
         // The joined view (fresh results + manifest stand-ins for files the
         // continued pass already stamped) is the phase-2 target source; for
-        // a complete verify it is the identity transform.
-        let joined = join_verify_with_manifest(&verify_run.result, &facts.entries);
+        // a complete verify it is the identity transform. A FRESH baseline
+        // is the one case where the raw result selects nothing: every file
+        // is `New` (the baseline was created THIS session) and refresh
+        // selects `Matched` only (REFRESH.md §9). The owner decision of
+        // 2026-12-04 offers a full rewrite on the first pass, so the entries
+        // stand in as matched — the same synthesis the decline path uses;
+        // safety is unchanged: every file is rechecked (size+mtime) and its
+        // content re-hashed during the rewrite (REFRESH.md §2/§7) against
+        // the hashes this very session wrote.
+        let joined = if verify_run.fresh {
+            synth_verify_from_entries(&facts.entries)
+        } else {
+            join_verify_with_manifest(&verify_run.result, &facts.entries)
+        };
         let capacity = smart
             .as_ref()
             .and_then(|report| report.capacity_bytes)
@@ -4631,6 +4643,70 @@ mod tests {
             ui.says()
         );
         assert!(ui.said("Всё в порядке"), "{:?}", ui.says());
+    }
+
+    /// FIRST-RUN regression (owner report of 2026-12-06, D: "Drive", 226 073
+    /// files): on a volume with NO manifest the accepted phase 2 used to
+    /// rewrite NOTHING — the baseline this session created lists every file
+    /// as `New`, and refresh selects `Matched` only, so the pass ran with an
+    /// empty target list against an offer that promised everything. The
+    /// baseline entries (written by this very session) stand in as matched,
+    /// the pass really rewrites, and the manifest gets the pass date.
+    #[test]
+    fn first_run_accept_rewrites_the_fresh_baseline() {
+        let dir = TempDir::new().expect("tempdir");
+        let out = TempDir::new().expect("out");
+        let a = write_rel(dir.path(), "a.bin", &[0xA5; 2048]);
+        let b = write_rel(dir.path(), "b.bin", &[0x5A; 1024]);
+        age_file(&a, 14.0);
+        age_file(&b, 14.0);
+        let probe = MockProbe {
+            devices: vec![archive_device(dir.path())],
+            identity: identity(),
+        };
+        // NO baseline_verify here: the wizard's own phase 1 IS the first
+        // run (everything lands in the manifest as `New`).
+        let ext = MockExt::new();
+        let ui = MockUi::new().with_phase2(true);
+        let code = run(&deps(&probe, &ext), &ctx(out.path(), None), &ui, true);
+        assert_eq!(code, ExitCode::Success, "says: {:?}", ui.says());
+        // The offer promised the full volume…
+        let offers: Vec<Phase2Offer> = ui
+            .journal()
+            .into_iter()
+            .filter_map(|event| match event {
+                MockEvent::ConfirmPhase2(offer) => Some(offer),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(offers.len(), 1);
+        assert_eq!(offers[0].files, 2);
+        assert_eq!(offers[0].bytes_to_write, 2048 + 1024);
+        // …and the pass delivered: progress relayed, both files stamped,
+        // the manifest carries the pass date.
+        assert!(
+            ui.count(|e| matches!(e, MockEvent::RefreshTick(_))) > 0,
+            "the accepted offer must actually rewrite: {:?}",
+            ui.says()
+        );
+        assert!(ui.said("обновлено 2 файлов"), "{:?}", ui.says());
+        let state = crate::passes::latest_pass(dir.path(), crate::passes::PassPhase::Refresh)
+            .expect("store readable")
+            .expect("the rewrite pass is recorded");
+        for rel in ["a.bin", "b.bin"] {
+            assert_eq!(
+                state.results.get(rel).map(String::as_str),
+                Some("done"),
+                "{rel} stamped done"
+            );
+        }
+        let (header, _) =
+            crate::manifest::read_manifest(&manifest_file(dir.path())).expect("manifest");
+        assert_eq!(
+            header.last_refreshed.as_deref(),
+            Some(state.pass.as_str()),
+            "the rewrite stamped the pass date"
+        );
     }
 
     /// Accepting phase 2 runs the SAME core refresh pass: files refreshed,
